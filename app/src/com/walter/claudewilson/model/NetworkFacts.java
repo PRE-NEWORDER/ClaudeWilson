@@ -92,9 +92,8 @@ public final class NetworkFacts {
     public List<String> tunnelInterfaces() {
         List<String> tunnels = new ArrayList<String>();
         for (String name : interfaceNames) {
-            String lower = name.toLowerCase(java.util.Locale.ROOT);
-            if (lower.startsWith("tun") || lower.startsWith("ppp") || lower.startsWith("wg")
-                    || lower.startsWith("tap")) {
+            if (!NetworkRules.isCellularInterfaceName(name)
+                    && NetworkRules.isKnownTunnelPrefix(name)) {
                 tunnels.add(name);
             }
         }

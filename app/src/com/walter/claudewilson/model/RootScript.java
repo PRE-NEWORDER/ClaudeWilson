@@ -18,20 +18,26 @@ public final class RootScript {
 
     /** Restores the recorded SSAID for one package in one user, atomically. */
     public static String restoreSsaid(String user, String pkg) {
+        validateUserAndPackage(user, pkg);
+        String sedPkg = escapeSedRegex(pkg);
         return "U=" + user
+                + "; P=" + pkg
                 + "; F=/data/system/users/$U/settings_ssaid.xml; "
                 + "B=/data/local/tmp/ssaid_orig_$U; "
                 + "K=/data/local/tmp/ssaid_file_$U.abx; "
                 + "[ -s $B ] || { echo aid-skip; exit 0; }; "
+                + "O=$(tr -d \"\\r\\n \" < $B 2>/dev/null); "
+                + "case \"$O\" in *[!0-9a-fA-F]*|\"\") echo FAIL:bad-ssaid; exit 1 ;; esac; "
+                + "[ ${#O} -ge 16 ] && [ ${#O} -le 64 ] || { echo FAIL:bad-ssaid-len; exit 1; }; "
                 + "[ -f $K ] || cp $F $K; "
-                + "O=$(cat $B); T=/data/local/tmp/ssaid_r_$U.xml; "
+                + "T=/data/local/tmp/ssaid_r_$U.xml; "
                 + "ABX=0; [ \"$(head -c 3 $F 2>/dev/null)\" = \"ABX\" ] && ABX=1; "
                 + "if [ $ABX -eq 1 ]; then abx2xml $F $T 2>/dev/null"
                 + " || { echo FAIL:decode; exit 0; };"
                 + " else cp $F $T 2>/dev/null"
                 + " || { echo FAIL:decode; exit 0; }; fi; "
-                + "sed -i \"/" + pkg + "/s/value=\\\"[^\\\"]*\\\"/value=\\\"$O\\\"/g\" $T; "
-                + "sed -i \"/" + pkg + "/s/defaultValue=\\\"[^\\\"]*\\\"/defaultValue=\\\"$O\\\"/g\" $T; "
+                + "sed -i \"/" + sedPkg + "/s/value=\\\"[^\\\"]*\\\"/value=\\\"$O\\\"/g\" $T; "
+                + "sed -i \"/" + sedPkg + "/s/defaultValue=\\\"[^\\\"]*\\\"/defaultValue=\\\"$O\\\"/g\" $T; "
                 + "W=/data/local/tmp/ssaid_w_$U.abx; "
                 + "if [ $ABX -eq 1 ]; then xml2abx $T $W"
                 + " || { echo FAIL:encode; exit 0; };"
@@ -48,7 +54,10 @@ public final class RootScript {
      * the untouched file, then reads the result back before reporting success.
      */
     public static String randomizeSsaid(String user, String pkg) {
+        validateUserAndPackage(user, pkg);
+        String sedPkg = escapeSedRegex(pkg);
         return "U=" + user
+                + "; P=" + pkg
                 + "; F=/data/system/users/$U/settings_ssaid.xml; "
                 + "T=/data/local/tmp/ssaid_$U.xml; "
                 + "B=/data/local/tmp/ssaid_orig_$U; "
@@ -58,13 +67,13 @@ public final class RootScript {
                 + " || { echo FAIL:decode; exit 0; };"
                 + " else cp $F $T 2>/dev/null"
                 + " || { echo FAIL:decode; exit 0; }; fi; "
-                + "grep -q " + pkg + " $T || { echo no-target-entry; exit 0; }; "
+                + "grep -qF \"$P\" $T || { echo no-target-entry; exit 0; }; "
                 + "[ -f $K ] || cp $F $K; "
-                + "[ -s $B ] || grep " + pkg + " $T | grep -o value=.[0-9a-f]*"
+                + "[ -s $B ] || grep -F \"$P\" $T | grep -o value=.[0-9a-fA-F]*"
                 + " | head -1 | cut -d\\\" -f2 > $B; "
                 + "NEW=$(cat /proc/sys/kernel/random/uuid | tr -d - | cut -c1-16); "
-                + "sed -i \"/" + pkg + "/s/value=\\\"[^\\\"]*\\\"/value=\\\"$NEW\\\"/g\" $T; "
-                + "sed -i \"/" + pkg + "/s/defaultValue=\\\"[^\\\"]*\\\"/defaultValue=\\\"$NEW\\\"/g\" $T; "
+                + "sed -i \"/" + sedPkg + "/s/value=\\\"[^\\\"]*\\\"/value=\\\"$NEW\\\"/g\" $T; "
+                + "sed -i \"/" + sedPkg + "/s/defaultValue=\\\"[^\\\"]*\\\"/defaultValue=\\\"$NEW\\\"/g\" $T; "
                 + "W=/data/local/tmp/ssaid_w_$U.abx; "
                 + "if [ $ABX -eq 1 ]; then xml2abx $T $W"
                 + " || { echo FAIL:encode; exit 0; };"
@@ -80,5 +89,65 @@ public final class RootScript {
                 + " || { echo FAIL:verify; exit 0; }; fi; "
                 + "grep -q $NEW $V || { echo FAIL:verify; exit 0; }; "
                 + "rm -f $V && echo AID:$NEW u$U orig-saved";
+    }
+
+    /**
+     * Atomically writes a base64-encoded config file inside a {@code 0755} directory via a
+     * same-directory {@code .tmp.$$} staging file ({@code chmod 0644}) and {@code mv -f},
+     * eliminating world-writable {@code 0777} directory tampering and symlink TOCTOU races.
+     */
+    public static String atomicWriteBase64(String dir, String targetPath,
+                                           String base64Payload, boolean isRoot) {
+        if (base64Payload == null || !base64Payload.matches("[A-Za-z0-9+/=]*")) {
+            throw new IllegalArgumentException("invalid base64 payload");
+        }
+        String dirPerm = isRoot
+                ? "chmod 0755 " + dir
+                : "(chmod 0755 " + dir + " 2>/dev/null || true)";
+        String tmpPath = targetPath + ".tmp.$$";
+        return "mkdir -p " + dir
+                + " && " + dirPerm
+                + " && TMP=" + tmpPath
+                + " && rm -f \"$TMP\""
+                + " && printf %s '" + base64Payload + "' | base64 -d > \"$TMP\""
+                + " && chmod 0644 \"$TMP\""
+                + " && mv -f \"$TMP\" " + targetPath
+                + " && sync";
+    }
+
+    /**
+     * Atomically writes a validated token (such as {@code guard.mode}) inside a {@code 0755}
+     * directory via {@code .tmp.$$}, {@code chmod 0644}, and {@code mv -f}.
+     */
+    public static String atomicWriteToken(String dir, String targetPath,
+                                          String tokenValue, boolean isRoot) {
+        if (!ShellQuote.safeToken(tokenValue)) {
+            throw new IllegalArgumentException("unsafe token value");
+        }
+        String dirPerm = isRoot
+                ? "chmod 0755 " + dir
+                : "(chmod 0755 " + dir + " 2>/dev/null || true)";
+        String tmpPath = targetPath + ".tmp.$$";
+        return "mkdir -p " + dir
+                + " && " + dirPerm
+                + " && TMP=" + tmpPath
+                + " && rm -f \"$TMP\""
+                + " && printf '%s' '" + tokenValue + "' > \"$TMP\""
+                + " && chmod 0644 \"$TMP\""
+                + " && mv -f \"$TMP\" " + targetPath
+                + " && sync";
+    }
+
+    private static void validateUserAndPackage(String user, String pkg) {
+        if (!ShellQuote.numeric(user)) {
+            throw new IllegalArgumentException("invalid user id: " + user);
+        }
+        if (!ShellQuote.packageName(pkg)) {
+            throw new IllegalArgumentException("invalid package name: " + pkg);
+        }
+    }
+
+    private static String escapeSedRegex(String pkg) {
+        return pkg.replace(".", "\\.");
     }
 }

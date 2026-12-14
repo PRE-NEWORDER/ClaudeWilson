@@ -28,4 +28,11 @@
 45005=skt|sk telecom|sktelecom
 45008=kt|olleh
 45006=lg u+|lgu|lg uplus
-404=airtel|jio|vi|vodafone|idea|bsnl
+302220=telus|koodo
+302610=bell|virgin
+302720=rogers|fido
+405874=jio|reliance
+405854=jio|reliance
+40445=airtel|bharti
+40410=airtel|bharti
+40420=vi|vodafone|idea

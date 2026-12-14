@@ -12,14 +12,15 @@ import java.util.concurrent.TimeUnit;
 /**
  * Runs one short-lived binary argument vector and returns what it wrote.
  *
- * <p>Properties the old helper lacked: an explicit charset (the platform default silently mangles
- * non-ASCII output), a result that distinguishes failure from an empty answer, and a hard cap on
- * how long we wait for the child to exit. Output is drained before that wait -- stopping early
- * leaves the child blocked on a full pipe, which turns a working command into a timeout.
+ * <p>Drains child stdout/stderr on a bounded daemon thread while the calling thread enforces a
+ * hard {@link Process#waitFor(long, TimeUnit)} deadline and {@link Process#destroyForcibly()} on
+ * timeout, preventing a hung child that keeps stdout open from blocking forever.
  */
 public final class Shell {
     private static final Charset UTF_8 = Charset.forName("UTF-8");
     private static final long TIMEOUT_MS = 2000L;
+    private static final int MAX_LINES = 4096;
+    private static final int MAX_CHARS = 262144;
 
     private Shell() {
     }
@@ -34,44 +35,97 @@ public final class Shell {
         return run(argv, false);
     }
 
-    private static Text run(String[] argv, boolean firstLineOnly) {
+    private static Text run(final String[] argv, boolean firstLineOnly) {
         Process process = null;
         try {
             process = new ProcessBuilder(argv).redirectErrorStream(true).start();
-            List<String> lines = new ArrayList<String>();
-            BufferedReader reader = new BufferedReader(
-                    new InputStreamReader(process.getInputStream(), UTF_8));
             try {
-                String line;
-                while ((line = reader.readLine()) != null) {
-                    lines.add(line);
-                }
-            } finally {
-                reader.close();
+                process.getOutputStream().close();
+            } catch (Exception ignored) {
             }
+            final Process child = process;
+            final List<String> lines = new ArrayList<String>();
+            Thread readerThread = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    BufferedReader reader = null;
+                    try {
+                        reader = new BufferedReader(
+                                new InputStreamReader(child.getInputStream(), UTF_8));
+                        int chars = 0;
+                        String line;
+                        while ((line = reader.readLine()) != null) {
+                            if (lines.size() < MAX_LINES && chars < MAX_CHARS) {
+                                int remain = MAX_CHARS - chars;
+                                String kept = line.length() > remain
+                                        ? line.substring(0, remain) : line;
+                                synchronized (lines) {
+                                    lines.add(kept);
+                                }
+                                chars += kept.length() + 1;
+                            } else {
+                                char[] discard = new char[1024];
+                                while (reader.read(discard) != -1) {
+                                    // Drain remaining bytes so child does not stall on full pipe.
+                                }
+                                break;
+                            }
+                        }
+                    } catch (Exception ignored) {
+                    } finally {
+                        if (reader != null) {
+                            try {
+                                reader.close();
+                            } catch (Exception ignored) {
+                            }
+                        }
+                    }
+                }
+            }, "cw-shell-drain");
+            readerThread.setDaemon(true);
+            readerThread.start();
+
             if (!process.waitFor(TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
+                process.destroyForcibly();
+                try {
+                    process.getInputStream().close();
+                } catch (Exception ignored) {
+                }
+                try {
+                    readerThread.join(200L);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                }
                 Diag.warn("shell", "timeout: " + String.join(" ", argv), null);
                 return Text.unreadable();
             }
-            // stderr is merged into the stream above so a failure message is available for the
-            // log, which means a non-zero exit is what distinguishes "an error message" from
-            // "a value". Without this, `getenforce` being denied reads as a parsable answer.
+
+            try {
+                readerThread.join(500L);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+            }
+
             int exit = process.exitValue();
+            List<String> snapshot;
+            synchronized (lines) {
+                snapshot = new ArrayList<String>(lines);
+            }
             if (exit != 0) {
                 Diag.warn("shell", "exit " + exit + ": " + String.join(" ", argv)
-                        + ": " + String.join(" ", lines), null);
+                        + ": " + String.join(" ", snapshot), null);
                 return Text.unreadable();
             }
-            if (lines.isEmpty()) {
+            if (snapshot.isEmpty()) {
                 return Text.of("");
             }
-            return Text.of(firstLineOnly ? lines.get(0) : String.join("\n", lines));
+            return Text.of(firstLineOnly ? snapshot.get(0) : String.join("\n", snapshot));
         } catch (Exception e) {
             Diag.warn("shell", "failed: " + String.join(" ", argv), e);
             return Text.unreadable();
         } finally {
             if (process != null) {
-                process.destroy();
+                process.destroyForcibly();
             }
         }
     }

@@ -32,6 +32,7 @@ public final class IpGuardPolicy {
     public static final String ACTION_ALLOW = "ALLOW";
     public static final String ACTION_WARN = "OBSERVED";
     public static final String ACTION_KILL = "KILLED";
+    public static final String ACTION_HOLD = "HOLD";
 
     public static final String DIR = "/data/local/tmp/claudewilson";
     public static final String LOCK_DIR = DIR + "/lock";
@@ -117,6 +118,10 @@ public final class IpGuardPolicy {
 
         public boolean isAllow() {
             return ACTION_ALLOW.equals(action);
+        }
+
+        public boolean isHold() {
+            return ACTION_HOLD.equals(action);
         }
     }
 
@@ -208,6 +213,42 @@ public final class IpGuardPolicy {
 
         // Same-country IP rotation (or no violation) is always allowed.
         return new Verdict(ACTION_ALLOW, "", "ok", live, exp);
+    }
+
+    /**
+     * True when live egress country could not be verified ({@code liveIso} empty) and Bodyguard is
+     * in {@link BodyguardPolicy#MODE_BLOCK_KILL} with country/IP checks enabled, requiring the
+     * temporary UID firewall gate to stay closed (Fail-Closed) rather than releasing traffic.
+     */
+    public static boolean shouldHoldGateOnUnverifiedEgress(String guardMode, Config cfg,
+                                                           String liveIso) {
+        if (!normalizeIso(liveIso).isEmpty()) {
+            return false;
+        }
+        String mode = BodyguardPolicy.normalizeMode(guardMode);
+        Config c = cfg == null ? Config.defaults() : cfg;
+        return BodyguardPolicy.MODE_BLOCK_KILL.equals(mode) && c.needsCountryCheck();
+    }
+
+    /**
+     * Evaluates an unverified/timed-out egress probe ({@code liveIso == ""}): kills immediately if
+     * expected proxy dropped, holds the temporary firewall gate closed in {@code BLOCK_KILL} when
+     * country verification is required, and allows only when country verification is disabled or
+     * Bodyguard is not in {@code BLOCK_KILL}.
+     */
+    public static Verdict evaluateUnverifiedEgress(String guardMode, Config cfg,
+                                                   String expectedIso,
+                                                   boolean expectProxy, boolean proxyUp,
+                                                   Set<String> restrictedIsos) {
+        Config c = cfg == null ? Config.defaults() : cfg;
+        String exp = normalizeIso(expectedIso);
+        if (expectProxy && !proxyUp && c.killOnDrop) {
+            return evaluate(guardMode, c, exp, "", true, false, "", restrictedIsos);
+        }
+        if (shouldHoldGateOnUnverifiedEgress(guardMode, c, "")) {
+            return new Verdict(ACTION_HOLD, "egress:unverified", "unverified_hold", "", exp);
+        }
+        return new Verdict(ACTION_ALLOW, "", "unverified_allow", "", exp);
     }
 
     /**
@@ -550,19 +591,19 @@ public final class IpGuardPolicy {
         return NETLINK_IGNORE;
     }
 
-    /** True when the interface name is a known VPN / WireGuard / Tailscale tunnel device. */
+    /** True when the interface name is a known VPN / WireGuard / Tailscale / modern proxy tunnel. */
     public static boolean isTunnelInterfaceName(String name) {
         if (name == null || name.isEmpty()) {
             return false;
         }
-        String n = name.toLowerCase(Locale.ROOT);
-        return n.startsWith("tun")
-                || n.startsWith("utun")
-                || n.startsWith("wg")
-                || n.startsWith("tailscale")
-                || n.startsWith("ppp")
-                || n.startsWith("zt")
-                || n.startsWith("warp");
+        if (NetworkRules.isCellularInterfaceName(name)) {
+            return false;
+        }
+        if (NetworkRules.isKnownTunnelPrefix(name)) {
+            return true;
+        }
+        String n = name.trim().toLowerCase(Locale.ROOT);
+        return n.startsWith("zt");
     }
 
     /** Formats the per-target external incident log file path (outside target directories). */
@@ -594,7 +635,8 @@ public final class IpGuardPolicy {
 
     /**
      * Inserts an idempotent kernel Netfilter UID-level kill-switch rule in custom chain
-     * {@link #IPTABLES_CHAIN} for {@code targetPkg} only (blocking TCP/UDP/QUIC/DNS for that UID).
+     * {@link #IPTABLES_CHAIN} for {@code targetPkg} only (blocking TCP/UDP/QUIC/DNS for that UID),
+     * probing adaptive {@code -w 2} xtables lock wait support first.
      */
     public static String shellBlockUidCommand(String targetPkg) {
         if (!ShellQuote.packageName(targetPkg)) {
@@ -603,11 +645,26 @@ public final class IpGuardPolicy {
         return "TUID=$(pm list packages -U " + targetPkg + " 2>/dev/null | sed -n 's/.*uid://p' | head -1); "
                 + "if [ -n \"$TUID\" ]; then "
                 + "for IPT in iptables ip6tables; do "
-                + "$IPT -N " + IPTABLES_CHAIN + " 2>/dev/null || true; "
-                + "$IPT -C OUTPUT -j " + IPTABLES_CHAIN + " 2>/dev/null || $IPT -I OUTPUT 1 -j " + IPTABLES_CHAIN + " 2>/dev/null || true; "
-                + "$IPT -C " + IPTABLES_CHAIN + " -m owner --uid-owner \"$TUID\" -j REJECT 2>/dev/null || "
-                + "$IPT -I " + IPTABLES_CHAIN + " 1 -m owner --uid-owner \"$TUID\" -j REJECT 2>/dev/null || true; "
+                + "W=''; $IPT -w 2 -L -n >/dev/null 2>&1 && W='-w 2'; "
+                + "$IPT $W -N " + IPTABLES_CHAIN + " 2>/dev/null || true; "
+                + "$IPT $W -C OUTPUT -j " + IPTABLES_CHAIN + " 2>/dev/null || $IPT $W -I OUTPUT 1 -j " + IPTABLES_CHAIN + " 2>/dev/null || true; "
+                + "$IPT $W -C " + IPTABLES_CHAIN + " -m owner --uid-owner \"$TUID\" -j REJECT 2>/dev/null || "
+                + "$IPT $W -I " + IPTABLES_CHAIN + " 1 -m owner --uid-owner \"$TUID\" -j REJECT 2>/dev/null || true; "
                 + "done; fi";
+    }
+
+    /** Inserts an idempotent UID block rule for an already-resolved numeric {@code uid}. */
+    public static String shellBlockUidByNumberCommand(String uid) {
+        if (!ShellQuote.numeric(uid)) {
+            return "true";
+        }
+        return "for IPT in iptables ip6tables; do "
+                + "W=''; $IPT -w 2 -L -n >/dev/null 2>&1 && W='-w 2'; "
+                + "$IPT $W -N " + IPTABLES_CHAIN + " 2>/dev/null || true; "
+                + "$IPT $W -C OUTPUT -j " + IPTABLES_CHAIN + " 2>/dev/null || $IPT $W -I OUTPUT 1 -j " + IPTABLES_CHAIN + " 2>/dev/null || true; "
+                + "$IPT $W -C " + IPTABLES_CHAIN + " -m owner --uid-owner " + uid + " -j REJECT 2>/dev/null || "
+                + "$IPT $W -I " + IPTABLES_CHAIN + " 1 -m owner --uid-owner " + uid + " -j REJECT 2>/dev/null || true; "
+                + "done";
     }
 
     /** Removes any kernel Netfilter UID block rules for {@code targetPkg}. */
@@ -618,17 +675,46 @@ public final class IpGuardPolicy {
         return "TUID=$(pm list packages -U " + targetPkg + " 2>/dev/null | sed -n 's/.*uid://p' | head -1); "
                 + "if [ -n \"$TUID\" ]; then "
                 + "for IPT in iptables ip6tables; do "
-                + "while $IPT -D " + IPTABLES_CHAIN + " -m owner --uid-owner \"$TUID\" -j REJECT 2>/dev/null; do :; done; "
+                + "W=''; $IPT -w 2 -L -n >/dev/null 2>&1 && W='-w 2'; "
+                + "while $IPT $W -D " + IPTABLES_CHAIN + " -m owner --uid-owner \"$TUID\" -j REJECT 2>/dev/null; do :; done; "
                 + "done; fi";
+    }
+
+    /** Removes any UID block rules for an already-resolved numeric {@code uid}. */
+    public static String shellUnblockUidByNumberCommand(String uid) {
+        if (!ShellQuote.numeric(uid)) {
+            return "true";
+        }
+        return "for IPT in iptables ip6tables; do "
+                + "W=''; $IPT -w 2 -L -n >/dev/null 2>&1 && W='-w 2'; "
+                + "while $IPT $W -D " + IPTABLES_CHAIN + " -m owner --uid-owner " + uid + " -j REJECT 2>/dev/null; do :; done; "
+                + "done";
     }
 
     /** Cleanly unhooks and deletes {@link #IPTABLES_CHAIN} from both iptables and ip6tables. */
     public static String shellUnblockAllCommand() {
         return "for IPT in iptables ip6tables; do "
-                + "while $IPT -D OUTPUT -j " + IPTABLES_CHAIN + " 2>/dev/null; do :; done; "
-                + "$IPT -F " + IPTABLES_CHAIN + " 2>/dev/null || true; "
-                + "$IPT -X " + IPTABLES_CHAIN + " 2>/dev/null || true; "
+                + "W=''; $IPT -w 2 -L -n >/dev/null 2>&1 && W='-w 2'; "
+                + "while $IPT $W -D OUTPUT -j " + IPTABLES_CHAIN + " 2>/dev/null; do :; done; "
+                + "$IPT $W -F " + IPTABLES_CHAIN + " 2>/dev/null || true; "
+                + "$IPT $W -X " + IPTABLES_CHAIN + " 2>/dev/null || true; "
                 + "done";
+    }
+
+    /**
+     * Builds a shell-safe {@code cmd notification post} invocation using strict single-quote
+     * escaping ({@link ShellQuote#quote}) so {@code $}, backticks, and quotes never expand.
+     */
+    public static String shellPostNotificationCommand(String title, String tag, String body) {
+        if (body == null || body.isEmpty()) {
+            return "";
+        }
+        String inner = "cmd notification post -t "
+                + ShellQuote.quote(title == null ? "" : title) + " "
+                + ShellQuote.quote(tag == null ? "" : tag) + " "
+                + ShellQuote.quote(body);
+        return "su 2000 -c " + ShellQuote.quote(inner)
+                + " >/dev/null 2>&1 || " + inner + " >/dev/null 2>&1 || true";
     }
 
     /**

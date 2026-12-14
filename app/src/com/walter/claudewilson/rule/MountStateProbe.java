@@ -10,6 +10,7 @@ import com.walter.claudewilson.model.Status;
 
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
 
 /**
@@ -68,11 +69,25 @@ public final class MountStateProbe implements Probe {
 
     private static boolean isSystemPartition(String mountPoint) {
         return "/system".equals(mountPoint) || mountPoint.startsWith("/system/")
-                || mountPoint.startsWith("/vendor/");
+                || "/vendor".equals(mountPoint) || mountPoint.startsWith("/vendor/")
+                || "/product".equals(mountPoint) || mountPoint.startsWith("/product/")
+                || "/system_ext".equals(mountPoint) || mountPoint.startsWith("/system_ext/")
+                || "/odm".equals(mountPoint) || mountPoint.startsWith("/odm/")
+                || "/apex".equals(mountPoint) || mountPoint.startsWith("/apex/");
     }
 
     private static boolean looksInjected(Mount mount) {
-        return mount.source().contains("magisk") || "overlay".equals(mount.fsType())
-                || mount.source().contains("tmpfs");
+        String src = mount.source().toLowerCase(Locale.ROOT);
+        String fs = mount.fsType().toLowerCase(Locale.ROOT);
+        String opts = mount.options().toLowerCase(Locale.ROOT);
+        if (src.contains("magisk") || src.contains("ksu") || src.contains("apatch")
+                || src.contains("/data/adb") || opts.contains("/data/adb")
+                || "overlay".equals(fs) || src.contains("overlay")) {
+            return true;
+        }
+        if (src.contains("tmpfs") || "tmpfs".equals(fs)) {
+            return !"/apex".equals(mount.mountPoint());
+        }
+        return false;
     }
 }

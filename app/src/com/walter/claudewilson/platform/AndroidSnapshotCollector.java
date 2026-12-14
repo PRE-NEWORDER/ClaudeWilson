@@ -7,10 +7,12 @@ import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.hardware.biometrics.BiometricManager;
 import android.net.ConnectivityManager;
+import android.net.LinkProperties;
 import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.net.ProxyInfo;
 import android.os.Build;
+import android.os.SystemClock;
 import android.provider.Settings;
 import android.telephony.SubscriptionInfo;
 import android.telephony.SubscriptionManager;
@@ -20,7 +22,9 @@ import com.walter.claudewilson.model.Account;
 import com.walter.claudewilson.model.AttestationFacts;
 import com.walter.claudewilson.model.BuildValues;
 import com.walter.claudewilson.model.NetworkFacts;
+import com.walter.claudewilson.model.NetworkRules;
 import com.walter.claudewilson.model.PlatformFacts;
+import com.walter.claudewilson.model.ShellQuote;
 import com.walter.claudewilson.model.TlsFacts;
 import com.walter.claudewilson.model.Mount;
 import com.walter.claudewilson.model.SimValues;
@@ -32,6 +36,7 @@ import com.walter.claudewilson.model.Text;
 import java.io.BufferedReader;
 import java.io.Closeable;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileReader;
 import java.net.Inet6Address;
 import java.net.InetAddress;
@@ -63,6 +68,22 @@ public final class AndroidSnapshotCollector {
      * (attestation, TLS issuers, package census) and re-collect only the cheap ones.
      */
     private static volatile Snapshot cached;
+    private static volatile AttestationFacts cachedAttestation;
+    private static volatile long cachedAttestationElapsedMs;
+    private static final long ATTEST_COOLDOWN_MS = 15_000L;
+
+    private static final String[] OPTIONAL_ROOT_PROP_KEYS = {
+            "tricky.keybox_xml",
+            "tricky.keybox_has_bom",
+            "tricky.target_txt",
+            "tricky.security_patch_txt",
+            "pif.prop_txt",
+            "ksu.feature.kernel_umount",
+            "ksu.feature.selinux_hide",
+            "proc.vending.maps",
+            "proc.target.maps",
+            "proc.target.mountinfo",
+    };
 
     private static final String[] PROPS = {
             "ro.product.manufacturer",
@@ -87,13 +108,19 @@ public final class AndroidSnapshotCollector {
             "ro.build.version.codename",
             "ro.build.version.sdk",
             "ro.build.version.sdk_full",
+            "ro.build.version.security_patch",
+            "ro.vendor.build.security_patch",
             "ro.build.display.id",
             "ro.product.first_api_level",
             "ro.system.build.fingerprint",
+            "ro.system_ext.build.fingerprint",
             "ro.product.build.fingerprint",
             "ro.vendor.build.fingerprint",
             "ro.odm.build.fingerprint",
             "ro.bootimage.build.fingerprint",
+            "ro.system_dlkm.build.fingerprint",
+            "ro.vendor_dlkm.build.fingerprint",
+            "ro.odm_dlkm.build.fingerprint",
             "ro.boot.flash.locked",
             "ro.boot.verifiedbootstate",
             "ro.boot.vbmeta.device_state",
@@ -102,6 +129,19 @@ public final class AndroidSnapshotCollector {
             "sys.oem_unlock_allowed",
             "ro.debuggable",
             "ro.secure",
+            "service.adb.root",
+            "ro.build.version.nemux",
+            "nemu_debug",
+            "nemud.device.id",
+            "ro.build.hv.platform",
+            "ro.enable.keymouse",
+            "ro.build.version.overseas",
+            "qemu.hw.mainkeys",
+            "ro.kernel.qemu",
+            "ro.hardware",
+            "gsm.version.ril-impl",
+            "net.dns1",
+            "net.dns2",
     };
 
     public Snapshot collect(Context context, String targetPackage,
@@ -167,6 +207,14 @@ public final class AndroidSnapshotCollector {
         for (Map.Entry<String, Text> entry : props.entrySet()) {
             builder.prop(entry.getKey(), entry.getValue());
         }
+        collectLinkDns(app, mirrorVpn, builder);
+        if (reuse) {
+            for (String key : OPTIONAL_ROOT_PROP_KEYS) {
+                builder.prop(key, base.prop(key));
+            }
+        } else {
+            collectOptionalRootSignals(builder, targetPackage);
+        }
         collectMounts(builder);
         if (reuse) {
             builder.packages(base.packages(), base.packageLabels(), base.packagesReadable());
@@ -209,7 +257,195 @@ public final class AndroidSnapshotCollector {
                     ? Shell.firstLine("getprop", key)
                     : Text.of(parsed.get(key)));
         }
+        collectKernelExposureProps(props);
         return props;
+    }
+
+    private static void collectKernelExposureProps(Map<String, Text> props) {
+        Text dmesg = readFirstLine("/proc/sys/kernel/dmesg_restrict");
+        if (dmesg.isReadable() && !dmesg.isEmpty()) {
+            props.put("sys.kernel.dmesg_restrict", dmesg);
+        }
+        Text kptr = readFirstLine("/proc/sys/kernel/kptr_restrict");
+        if (kptr.isReadable() && !kptr.isEmpty()) {
+            props.put("sys.kernel.kptr_restrict", kptr);
+        }
+        props.put("sys.kernel.config_gz_readable", probeConfigGzReadable());
+    }
+
+    private static Text probeConfigGzReadable() {
+        FileInputStream in = null;
+        try {
+            File f = new File("/proc/config.gz");
+            if (!f.exists()) {
+                return Text.of("0");
+            }
+            in = new FileInputStream(f);
+            int b = in.read();
+            return Text.of(b >= 0 ? "1" : "0");
+        } catch (Throwable ignored) {
+            return Text.of("0");
+        } finally {
+            close(in);
+        }
+    }
+
+    private static void collectLinkDns(Context app, boolean mirrorVpn, Snapshot.Builder builder) {
+        if (mirrorVpn) {
+            return;
+        }
+        try {
+            ConnectivityManager cm =
+                    (ConnectivityManager) app.getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm == null) {
+                return;
+            }
+            Network active = cm.getActiveNetwork();
+            if (active == null) {
+                return;
+            }
+            LinkProperties lp = cm.getLinkProperties(active);
+            if (lp == null || lp.getDnsServers() == null || lp.getDnsServers().isEmpty()) {
+                return;
+            }
+            StringBuilder sb = new StringBuilder();
+            for (InetAddress dns : lp.getDnsServers()) {
+                if (dns == null) {
+                    continue;
+                }
+                String host = dns.getHostAddress();
+                if (host != null && !host.isEmpty()) {
+                    if (sb.length() > 0) {
+                        sb.append(',');
+                    }
+                    sb.append(host);
+                }
+            }
+            if (sb.length() > 0) {
+                builder.prop("net.dns", Text.of(sb.toString()));
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /**
+     * Read-only, non-blocking privileged collection of TrickyStore/PIF configs, KSU features, and
+     * target/Play Store memory/mount summaries. Never throws; leaves props unreadable when non-root.
+     */
+    private static void collectOptionalRootSignals(Snapshot.Builder builder, String targetPackage) {
+        try {
+            if (!com.walter.claudewilson.RootShell.rootReady()) {
+                return;
+            }
+            String safeTarget = ShellQuote.packageName(targetPackage) ? targetPackage : "";
+            String script = "echo '@@CW_TS_BOM@@'; "
+                    + "if [ -f /data/adb/tricky_store/keybox.xml ]; then "
+                    + "  H=$(dd if=/data/adb/tricky_store/keybox.xml bs=1 count=3 2>/dev/null | od -An -tx1 | tr -d ' \\r\\n'); "
+                    + "  [ \"$H\" = \"efbbbf\" ] && echo 1 || echo 0; "
+                    + "  echo '@@CW_TS_XML@@'; "
+                    + "  sed '/<PrivateKey/,/<\\/PrivateKey>/d' /data/adb/tricky_store/keybox.xml 2>/dev/null | head -n 400; "
+                    + "else echo ''; echo '@@CW_TS_XML@@'; fi; "
+                    + "echo '@@CW_TS_TARGET@@'; "
+                    + "[ -f /data/adb/tricky_store/target.txt ] && head -n 120 /data/adb/tricky_store/target.txt 2>/dev/null; "
+                    + "echo '@@CW_TS_PATCH@@'; "
+                    + "[ -f /data/adb/tricky_store/security_patch.txt ] && head -n 40 /data/adb/tricky_store/security_patch.txt 2>/dev/null; "
+                    + "echo '@@CW_PIF@@'; "
+                    + "if [ -f /data/adb/pif.prop ]; then head -n 60 /data/adb/pif.prop 2>/dev/null; "
+                    + "elif [ -f /data/adb/pif.json ]; then head -n 60 /data/adb/pif.json 2>/dev/null; "
+                    + "elif [ -f /data/adb/modules/playintegrityfix/pif.prop ]; then head -n 60 /data/adb/modules/playintegrityfix/pif.prop 2>/dev/null; fi; "
+                    + "echo '@@CW_KSU@@'; "
+                    + "[ -x /data/adb/ksud ] && /data/adb/ksud feature list 2>/dev/null | head -n 20; "
+                    + "echo '@@CW_VMAPS@@'; "
+                    + "VP=$(pidof com.android.vending 2>/dev/null | awk '{print $1}'); "
+                    + "[ -n \"$VP\" ] && [ -r \"/proc/$VP/maps\" ] && { echo '__READ__'; "
+                    + "  grep -iE ' rwxp |/libhoudini\\.so|rezygisk|zygisk|lsposed|lspd|lsplant|frida|gum-js|tricky_store|playintegrityfix|cwpersona|claudewilson|hma_oss|shamiko' \"/proc/$VP/maps\" 2>/dev/null | head -n 120; }; "
+                    + "echo '@@CW_TMAPS@@'; "
+                    + (safeTarget.isEmpty() ? "" :
+                    "TP=$(pidof " + safeTarget + " 2>/dev/null | awk '{print $1}'); "
+                    + "if [ -n \"$TP\" ] && [ -r \"/proc/$TP/maps\" ]; then echo '__READ__'; "
+                    + "  grep -iE ' rwxp |/libhoudini\\.so|rezygisk|zygisk|lsposed|lspd|lsplant|frida|gum-js|tricky_store|playintegrityfix|cwpersona|claudewilson|hma_oss|shamiko' \"/proc/$TP/maps\" 2>/dev/null | head -n 120; "
+                    + "  echo '@@CW_TMNT@@'; echo '__READ__'; "
+                    + "  grep -iE '/data/adb|ksu|apatch|magisk| /system| /vendor| /product| /system_ext| /odm| /apex' \"/proc/$TP/mountinfo\" 2>/dev/null | head -n 120; "
+                    + "else echo '@@CW_TMNT@@'; fi; ")
+                    + (safeTarget.isEmpty() ? "echo '@@CW_TMNT@@'; " : "")
+                    + "echo '@@CW_END@@'";
+            String out = com.walter.claudewilson.RootShell.run(script, 32768);
+            if (out == null || !out.contains("@@CW_TS_BOM@@")) {
+                return;
+            }
+            String bomSec = sectionBetween(out, "@@CW_TS_BOM@@", "@@CW_TS_XML@@").trim();
+            String xmlSec = sectionBetween(out, "@@CW_TS_XML@@", "@@CW_TS_TARGET@@").trim();
+            String tgtSec = sectionBetween(out, "@@CW_TS_TARGET@@", "@@CW_TS_PATCH@@").trim();
+            String patSec = sectionBetween(out, "@@CW_TS_PATCH@@", "@@CW_PIF@@").trim();
+            String pifSec = sectionBetween(out, "@@CW_PIF@@", "@@CW_KSU@@").trim();
+            String ksuSec = sectionBetween(out, "@@CW_KSU@@", "@@CW_VMAPS@@").trim();
+            String vmapsSec = sectionBetween(out, "@@CW_VMAPS@@", "@@CW_TMAPS@@").trim();
+            String tmapsSec = sectionBetween(out, "@@CW_TMAPS@@", "@@CW_TMNT@@").trim();
+            String tmntSec = sectionBetween(out, "@@CW_TMNT@@", "@@CW_END@@").trim();
+
+            builder.prop("tricky.keybox_has_bom", Text.of(bomSec));
+            builder.prop("tricky.keybox_xml", Text.of(xmlSec));
+            builder.prop("tricky.target_txt", Text.of(tgtSec));
+            builder.prop("tricky.security_patch_txt", Text.of(patSec));
+            builder.prop("pif.prop_txt", Text.of(pifSec));
+
+            if (!ksuSec.isEmpty()) {
+                parseKsuFeatures(ksuSec, builder);
+            }
+            if (vmapsSec.startsWith("__READ__")) {
+                builder.prop("proc.vending.maps",
+                        Text.of(vmapsSec.substring("__READ__".length()).trim()));
+            }
+            if (tmapsSec.startsWith("__READ__")) {
+                builder.prop("proc.target.maps",
+                        Text.of(tmapsSec.substring("__READ__".length()).trim()));
+            }
+            if (tmntSec.startsWith("__READ__")) {
+                builder.prop("proc.target.mountinfo",
+                        Text.of(tmntSec.substring("__READ__".length()).trim()));
+            }
+        } catch (Throwable e) {
+            Diag.warn("optional-root", "optional root snapshot signals skipped", e);
+        }
+    }
+
+    private static String sectionBetween(String text, String startTag, String endTag) {
+        int s = text.indexOf(startTag);
+        if (s < 0) {
+            return "";
+        }
+        s += startTag.length();
+        int e = text.indexOf(endTag, s);
+        return e < 0 ? text.substring(s) : text.substring(s, e);
+    }
+
+    private static void parseKsuFeatures(String ksuOut, Snapshot.Builder builder) {
+        for (String rawLine : ksuOut.split("\\r?\\n")) {
+            String lower = rawLine.trim().toLowerCase(Locale.ROOT);
+            if (lower.contains("kernel_umount")) {
+                builder.prop("ksu.feature.kernel_umount",
+                        Text.of(extractKsuFeatureStatus(rawLine)));
+            } else if (lower.contains("selinux_hide") || lower.contains("sulog")) {
+                if (lower.contains("selinux_hide")) {
+                    builder.prop("ksu.feature.selinux_hide",
+                            Text.of(extractKsuFeatureStatus(rawLine)));
+                }
+            }
+        }
+    }
+
+    private static String extractKsuFeatureStatus(String line) {
+        String upper = line.toUpperCase(Locale.ROOT);
+        if (upper.contains("DISABLED")) {
+            return "DISABLED";
+        }
+        if (upper.contains("UNSUPPORTED")) {
+            return "UNSUPPORTED";
+        }
+        if (upper.contains("ENABLED")) {
+            return "ENABLED";
+        }
+        return line.trim();
     }
 
     /** Parses the {@code [key]: [value]} lines printed by {@code getprop}. */
@@ -373,7 +609,8 @@ public final class AndroidSnapshotCollector {
         }
         return new SimValues(operator, simCountry, networkCountry, carrier,
                 Locale.getDefault().getCountry().toLowerCase(Locale.ROOT),
-                TimeZone.getDefault().getRawOffset() / 3600000, subscriptions);
+                TimeZone.getDefault().getOffset(System.currentTimeMillis()) / 3600000,
+                subscriptions);
     }
 
     /**
@@ -495,16 +732,28 @@ public final class AndroidSnapshotCollector {
             }
         }
         AttestationFacts attestation;
-        try {
-            Attest attest = Attest.generate(app);
-            attestation = new AttestationFacts(true, true, attest.securityLevelName(),
-                    attest.verifiedBoot, attest.rootOfTrustPresent, attest.deviceLocked,
-                    attest.osVersion, attest.osPatchLevel, tags(attest.teeTags),
-                    props(attest), attest.challengeHex(), "");
-        } catch (Exception e) {
-            Diag.warn("platform", "attestation", e);
-            attestation = AttestationFacts.failed(
-                    e.getClass().getSimpleName() + ": " + e.getMessage());
+        long nowElapsed = SystemClock.elapsedRealtime();
+        AttestationFacts prevAttest = cachedAttestation;
+        if (prevAttest != null && prevAttest.available()
+                && (nowElapsed - cachedAttestationElapsedMs) >= 0L
+                && (nowElapsed - cachedAttestationElapsedMs) < ATTEST_COOLDOWN_MS) {
+            attestation = prevAttest;
+        } else {
+            try {
+                Attest attest = Attest.generate(app);
+                attestation = new AttestationFacts(true, true, attest.securityLevelName(),
+                        attest.verifiedBoot, attest.rootOfTrustPresent, attest.deviceLocked,
+                        attest.osVersion, attest.osPatchLevel, tags(attest.teeTags),
+                        props(attest), attest.challengeHex(), "",
+                        attest.chainExpired, attest.chainNotYetValid,
+                        attest.aospSoftwareRoot, attest.chainLength);
+                cachedAttestation = attestation;
+                cachedAttestationElapsedMs = nowElapsed;
+            } catch (Exception e) {
+                Diag.warn("platform", "attestation", e);
+                attestation = AttestationFacts.failed(
+                        e.getClass().getSimpleName() + ": " + e.getMessage());
+            }
         }
         return new PlatformFacts(true, attestation, strongbox, biometric, deviceSecure,
                 packagesChecked, storePresent, storeVersion, gmsVersion, revanced);
@@ -701,14 +950,13 @@ public final class AndroidSnapshotCollector {
                 addresses, proxyHost, proxyPort, proxyViaVpn);
     }
 
-    /** The same prefixes the target payload filters (persona.js IF_BAD). */
+    /** The same tunnel prefixes the target payload and NetworkFacts filter. */
     private static boolean tunnelName(String name) {
-        if (name == null) {
+        if (name == null || name.isEmpty()) {
             return false;
         }
-        String lower = name.toLowerCase(Locale.ROOT);
-        return lower.startsWith("tun") || lower.startsWith("ppp") || lower.startsWith("wg")
-                || lower.startsWith("tap") || lower.startsWith("utun");
+        return !NetworkRules.isCellularInterfaceName(name)
+                && NetworkRules.isKnownTunnelPrefix(name);
     }
 
     private static String append(String current, String addition) {

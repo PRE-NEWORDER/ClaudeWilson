@@ -697,13 +697,20 @@ final class IpGuardDaemon {
         }
 
         if (liveIso.isEmpty()) {
-            // Probe unreachable while route/proxy exists: do not strand user on a temp gate
-            // unless proxy actually dropped; re-check proxyUp before releasing.
-            if (cfg.expectProxy && !hasProxy()) {
-                IpGuardPolicy.Verdict dropV = IpGuardPolicy.evaluate(
-                        cfg.mode, cfg.ipCfg, cfg.expectedIso, "", true, false, "",
-                        cfg.restrictedIsos);
-                applyVerdict(cfg, dropV, "", "", source);
+            boolean proxyStillUp = hasProxy();
+            IpGuardPolicy.Verdict unv = IpGuardPolicy.evaluateUnverifiedEgress(
+                    cfg.mode, cfg.ipCfg, cfg.expectedIso, cfg.expectProxy, proxyStillUp,
+                    cfg.restrictedIsos);
+            if (unv.isKill()) {
+                applyVerdict(cfg, unv, "", "", source);
+            } else if (unv.isHold()) {
+                // Fail-closed: hold temporary UID gate engaged and alert when egress country cannot be verified.
+                if (isTargetAlive(cfg.targetPkg)) {
+                    engageTempGate(cfg.targetPkg);
+                }
+                dirtySinceLastVerify = true;
+                emitIncident(cfg, "OBSERVED", unv.signalKey, source,
+                        "Egress unverified - target network held");
             } else {
                 releaseTempGateIfUnlocked(cfg);
             }
@@ -853,14 +860,7 @@ final class IpGuardDaemon {
         if (uid.isEmpty()) {
             return false;
         }
-        String chain = IpGuardPolicy.IPTABLES_CHAIN;
-        String cmd = "for IPT in iptables ip6tables; do "
-                + "$IPT -N " + chain + " 2>/dev/null || true; "
-                + "$IPT -C OUTPUT -j " + chain + " 2>/dev/null || $IPT -I OUTPUT 1 -j " + chain + " 2>/dev/null || true; "
-                + "$IPT -C " + chain + " -m owner --uid-owner " + uid + " -j REJECT 2>/dev/null || "
-                + "$IPT -I " + chain + " 1 -m owner --uid-owner " + uid + " -j REJECT 2>/dev/null || true; "
-                + "done";
-        runShell(cmd);
+        runShell(IpGuardPolicy.shellBlockUidByNumberCommand(uid));
         return true;
     }
 
@@ -869,22 +869,14 @@ final class IpGuardDaemon {
         if (uid.isEmpty()) {
             return;
         }
-        String chain = IpGuardPolicy.IPTABLES_CHAIN;
-        String cmd = "for IPT in iptables ip6tables; do "
-                + "while $IPT -D " + chain + " -m owner --uid-owner " + uid + " -j REJECT 2>/dev/null; do :; done; "
-                + "done";
-        runShell(cmd);
+        runShell(IpGuardPolicy.shellUnblockUidByNumberCommand(uid));
     }
 
     private void postNotification(String title, String tag, String body) {
-        if (body == null || body.isEmpty()) {
-            return;
+        String cmd = IpGuardPolicy.shellPostNotificationCommand(title, tag, body);
+        if (!cmd.isEmpty()) {
+            runShell(cmd);
         }
-        String t = title.replace('\'', ' ').replace('"', ' ');
-        String tg = tag.replace('\'', ' ').replace('"', ' ');
-        String b = body.replace('\'', ' ').replace('"', ' ');
-        runShell("su 2000 -c \"cmd notification post -t '" + t + "' '" + tg + "' '" + b + "'\" "
-                + ">/dev/null 2>&1 || cmd notification post -t \"" + t + "\" \"" + tg + "\" \"" + b + "\" >/dev/null 2>&1 || true");
     }
 
     // ---- Fast Pure-Java OS Probes (Minimal Subprocess Overhead) -------------------------

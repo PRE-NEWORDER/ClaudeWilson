@@ -3,6 +3,7 @@ package com.walter.claudewilson;
 import android.content.Context;
 import android.util.Base64;
 
+import com.walter.claudewilson.model.RootScript;
 import com.walter.claudewilson.model.ShellQuote;
 import com.walter.claudewilson.model.TargetSpec;
 
@@ -268,18 +269,11 @@ final class RootActions {
         String encoded = Base64.encodeToString(json.getBytes(java.nio.charset.StandardCharsets.UTF_8),
                 Base64.NO_WRAP);
         // base64 is available in Android's toybox on every supported release. The JSON itself is
-        // never interpolated into the shell; only the base64 alphabet is. CONFIG_DIR is kept 0777
-        // and the target file is unlinked before redirect so root and Shizuku (uid 2000) can both
-        // update or clear the config across privilege-mode switches without ownership deadlocks.
-        String dirPerm = RootShell.rootReady()
-                ? "chmod 777 " + CONFIG_DIR
-                : "(chmod 777 " + CONFIG_DIR + " 2>/dev/null || chmod 755 " + CONFIG_DIR + " 2>/dev/null || true)";
-        String script = "mkdir -p " + CONFIG_DIR
-                + " && " + dirPerm
-                + " && rm -f " + path
-                + " && printf %s '" + encoded + "' | base64 -d > " + path
-                + " && chmod 644 " + path
-                + " && sync";
+        // never interpolated into the shell; only the base64 alphabet is. CONFIG_DIR is kept 0755
+        // and replaced via a same-directory .tmp.$$ staging file (0644) + atomic mv -f to prevent
+        // unprivileged local tampering and symlink TOCTOU races.
+        String script = RootScript.atomicWriteBase64(CONFIG_DIR, path, encoded,
+                RootShell.rootReady());
         return RootShell.runCapture(script);
     }
 
@@ -496,15 +490,8 @@ final class RootActions {
         }
         String norm = com.walter.claudewilson.model.BodyguardPolicy.normalizeMode(mode);
         String guardFile = CONFIG_DIR + "/guard.mode";
-        String dirPerm = RootShell.rootReady()
-                ? "chmod 777 " + CONFIG_DIR
-                : "(chmod 777 " + CONFIG_DIR + " 2>/dev/null || chmod 755 " + CONFIG_DIR + " 2>/dev/null || true)";
-        String script = "mkdir -p " + CONFIG_DIR
-                + " && " + dirPerm
-                + " && rm -f " + guardFile
-                + " && printf '%s' '" + norm + "' > " + guardFile
-                + " && chmod 644 " + guardFile
-                + " && sync";
+        String script = RootScript.atomicWriteToken(CONFIG_DIR, guardFile, norm,
+                RootShell.rootReady());
         RootShell.run(script, 64);
     }
 

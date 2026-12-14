@@ -12,6 +12,7 @@ import com.walter.claudewilson.model.Text;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 
 /**
  * Cross-checks the per-partition build fingerprints against the main one.
@@ -24,10 +25,14 @@ public final class PartitionFingerprintProbe implements Probe {
 
     private static final String[] PARTITIONS = {
             "ro.system.build.fingerprint",
+            "ro.system_ext.build.fingerprint",
             "ro.product.build.fingerprint",
             "ro.vendor.build.fingerprint",
             "ro.odm.build.fingerprint",
             "ro.bootimage.build.fingerprint",
+            "ro.system_dlkm.build.fingerprint",
+            "ro.vendor_dlkm.build.fingerprint",
+            "ro.odm_dlkm.build.fingerprint",
     };
 
     @Override
@@ -73,6 +78,15 @@ public final class PartitionFingerprintProbe implements Probe {
                     || !partition.product().equalsIgnoreCase(base.product())) {
                 diffs.add(key + " " + partition.brand() + "/" + partition.product()
                         + " vs " + base.brand() + "/" + base.product());
+            }
+            String partTags = partition.tags().toLowerCase(Locale.ROOT);
+            if (partTags.contains("test-keys") || partTags.contains("dev-keys")) {
+                diffs.add(key + " tags=" + partition.tags());
+            }
+            if ("user".equalsIgnoreCase(base.type())
+                    && ("userdebug".equalsIgnoreCase(partition.type())
+                            || "eng".equalsIgnoreCase(partition.type()))) {
+                diffs.add(key + " type=" + partition.type() + " vs " + base.type());
             }
         }
         if (readable == 0) {

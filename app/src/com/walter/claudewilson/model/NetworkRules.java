@@ -379,4 +379,36 @@ public final class NetworkRules {
         }
         return s;
     }
+
+    /**
+     * Parses Cloudflare {@code https://www.cloudflare.com/cdn-cgi/trace} key-value lines into
+     * {@code [ip, countryCode]} (both trimmed, uppercase 2-letter ISO excluding {@code XX}).
+     */
+    public static String[] parseCloudflareTrace(String body) {
+        if (body == null || body.isEmpty()) {
+            return new String[]{"", ""};
+        }
+        String ip = "";
+        String loc = "";
+        for (String rawLine : body.split("\\r?\\n")) {
+            String line = rawLine.trim();
+            int eq = line.indexOf('=');
+            if (eq <= 0) {
+                continue;
+            }
+            String k = line.substring(0, eq).trim();
+            String v = line.substring(eq + 1).trim();
+            if ("ip".equals(k)) {
+                if (v.matches("[0-9a-fA-F.:]+")) {
+                    ip = v;
+                }
+            } else if ("loc".equals(k)) {
+                String upper = v.toUpperCase(Locale.ROOT);
+                if (upper.matches("[A-Z]{2}") && !"XX".equals(upper)) {
+                    loc = upper;
+                }
+            }
+        }
+        return new String[]{ip, loc};
+    }
 }

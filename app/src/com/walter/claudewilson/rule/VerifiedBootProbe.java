@@ -2,12 +2,13 @@ package com.walter.claudewilson.rule;
 
 import com.walter.claudewilson.model.Finding;
 import com.walter.claudewilson.model.Layer;
-import com.walter.claudewilson.model.PlatformFacts;
 import com.walter.claudewilson.model.Probe;
 import com.walter.claudewilson.model.Reason;
 import com.walter.claudewilson.model.Snapshot;
 import com.walter.claudewilson.model.Status;
 import com.walter.claudewilson.model.Text;
+
+import java.util.Locale;
 
 /**
  * Verified Boot state from the boot properties.
@@ -38,21 +39,31 @@ public final class VerifiedBootProbe implements Probe {
         Text flashLocked = snapshot.prop("ro.boot.flash.locked");
         Text verifiedBoot = snapshot.prop("ro.boot.verifiedbootstate");
         Text deviceState = snapshot.prop("ro.boot.vbmeta.device_state");
+        Text verityMode = snapshot.prop("ro.boot.veritymode");
         Text oemUnlock = snapshot.prop("sys.oem_unlock_allowed");
-        if (!flashLocked.isReadable() && !verifiedBoot.isReadable()) {
+        if (!flashLocked.isReadable() && !verifiedBoot.isReadable()
+                && !deviceState.isReadable() && !verityMode.isReadable()) {
             return Finding.of(id(), layer(), field(), Status.UNKNOWN, Reason.UNREADABLE,
                     "ro.boot.* not collected");
         }
         String observed = "flash.locked=" + show(flashLocked) + " vbstate=" + show(verifiedBoot)
-                + " device_state=" + show(deviceState) + " oem_unlock=" + show(oemUnlock);
+                + " device_state=" + show(deviceState)
+                + (verityMode.isReadable() ? " veritymode=" + show(verityMode) : "")
+                + " oem_unlock=" + show(oemUnlock);
+        String vb = verifiedBoot.value().toLowerCase(Locale.ROOT);
+        boolean explicitUnlocked = "0".equals(flashLocked.value())
+                || "unlocked".equalsIgnoreCase(deviceState.value());
+        boolean badBootState = "orange".equals(vb) || "yellow".equals(vb) || "red".equals(vb);
+        boolean badVerity = verityMode.isReadable() && !verityMode.isEmpty()
+                && !"enforcing".equalsIgnoreCase(verityMode.value());
+        if (explicitUnlocked || badBootState || badVerity) {
+            return Finding.of(id(), layer(), field(), Status.FAIL, Reason.INCONSISTENT, observed);
+        }
         boolean locked = "1".equals(flashLocked.value())
-                || "locked".equals(deviceState.value());
-        boolean green = "green".equals(verifiedBoot.value());
+                || "locked".equalsIgnoreCase(deviceState.value());
+        boolean green = "green".equals(vb);
         if (locked && green) {
             return Finding.of(id(), layer(), field(), Status.PASS, Reason.OK, observed);
-        }
-        if ("orange".equals(verifiedBoot.value()) || "yellow".equals(verifiedBoot.value())) {
-            return Finding.of(id(), layer(), field(), Status.FAIL, Reason.INCONSISTENT, observed);
         }
         return Finding.of(id(), layer(), field(), Status.WARN, Reason.INCONSISTENT, observed);
     }

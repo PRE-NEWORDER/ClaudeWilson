@@ -5,6 +5,7 @@ import android.content.Context;
 import com.walter.claudewilson.model.AtomicTextFile;
 import com.walter.claudewilson.model.GeoTable;
 import com.walter.claudewilson.model.PersonaSalt;
+import com.walter.claudewilson.model.SimIdentitySynth;
 
 import org.json.JSONObject;
 
@@ -127,7 +128,8 @@ final class RegionPersona {
         String[] net = PersonaPanel.netFor(region.iso);
         java.util.List<Carrier> pool = pool(context, region);
         Carrier sim = pick(pool, rng);
-        String op = sim != null ? sim.op : net != null ? net[1] : region.mcc.split("/")[0] + "01";
+        String op = sim != null ? sim.op
+                : net != null ? net[1] : SimIdentitySynth.fallbackMccMnc(region.mcc);
         String carrier = sim != null ? pretty(region, sim.name)
                 : net != null ? net[2]
                 : region.carriers == null || region.carriers.isEmpty()
@@ -159,7 +161,7 @@ final class RegionPersona {
             }
         }
         if (out.isEmpty()) {
-            String fbOp = region.mcc.split("/")[0] + "01";
+            String fbOp = SimIdentitySynth.fallbackMccMnc(region.mcc);
             String fbName = region.carriers != null && !region.carriers.isEmpty()
                     ? region.carriers.split("/")[0] : region.iso.toUpperCase(java.util.Locale.ROOT);
             out.add(new CarrierEntry(fbOp, fbName));

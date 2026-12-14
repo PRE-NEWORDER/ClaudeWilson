@@ -8,6 +8,10 @@ import com.walter.claudewilson.model.AuditedBaselines;
 import com.walter.claudewilson.model.BodyguardEventCodec;
 import com.walter.claudewilson.model.BodyguardPolicy;
 import com.walter.claudewilson.model.IpGuardPolicy;
+import com.walter.claudewilson.model.KeyboxInspector;
+import com.walter.claudewilson.model.ProcessStealthInspector;
+import com.walter.claudewilson.model.SimIdentitySynth;
+import com.walter.claudewilson.model.TzCatalog;
 import com.walter.claudewilson.model.BuildValues;
 import com.walter.claudewilson.model.CheckConstraint;
 import com.walter.claudewilson.model.CheckItem;
@@ -77,6 +81,7 @@ import com.walter.claudewilson.rule.MountStateProbe;
 import com.walter.claudewilson.rule.PackageSuspicionProbe;
 import com.walter.claudewilson.rule.PartitionFingerprintProbe;
 import com.walter.claudewilson.rule.ProbeRegistry;
+import com.walter.claudewilson.rule.ProcessStealthProbe;
 import com.walter.claudewilson.rule.PropCoherenceProbe;
 import com.walter.claudewilson.rule.ProxyProbe;
 import com.walter.claudewilson.rule.RestrictedPropsProbe;
@@ -91,6 +96,7 @@ import com.walter.claudewilson.rule.TargetShapeProbe;
 import com.walter.claudewilson.rule.TargetSuViewProbe;
 import com.walter.claudewilson.rule.TargetVpnViewProbe;
 import com.walter.claudewilson.rule.TlsIssuerProbe;
+import com.walter.claudewilson.rule.TrickyStoreConfigProbe;
 import com.walter.claudewilson.rule.UserCaProbe;
 import com.walter.claudewilson.rule.VerifiedBootProbe;
 import com.walter.claudewilson.rule.VpnTunnelProbe;
@@ -286,6 +292,7 @@ public final class SelfTest {
         coordinateParserAndRadioOverridesWork();
         personaSaltLayersAndMemoryRulesWork();
         atomicTextFilePersistsAndReplacesCleanly();
+        reproduceFalseGreensAndHardeningGaps();
 
         report();
     }
@@ -4067,6 +4074,558 @@ public final class SelfTest {
                 dir.delete();
             }
         }
+    }
+
+    private static final String TEST_HW_CERT_PEM =
+            "-----BEGIN CERTIFICATE-----\n"
+            + "MIIBhTCCASqgAwIBAgIJALAv+dZ5FGXgMAoGCCqGSM49BAMCMDYxCzAJBgNVBAYT\n"
+            + "AlVTMQwwCgYDVQQKEwNURUUxGTAXBgNVBAMTEEhhcmR3YXJlIFRlZSBLZXkwHhcN\n"
+            + "MjMxMjMxMTYwMDAwWhcNMzMxMjI4MTYwMDAwWjA2MQswCQYDVQQGEwJVUzEMMAoG\n"
+            + "A1UEChMDVEVFMRkwFwYDVQQDExBIYXJkd2FyZSBUZWUgS2V5MFkwEwYHKoZIzj0C\n"
+            + "AQYIKoZIzj0DAQcDQgAEWTT1b6bM+LnDljGkdqvTj8GGGoegwtJyjRZrRJfV1IAq\n"
+            + "RgKCz/Nsz9iy/Oim6g3tfVH/3zG2AORMkmonQL1sa6MhMB8wHQYDVR0OBBYEFE/Z\n"
+            + "dmaTys4WuMS9IsFOXNfHaFj/MAoGCCqGSM49BAMCA0kAMEYCIQDapLEvjtikF5r3\n"
+            + "hEg5mxTkxfyKXGCiNgnNUt90t9juZgIhAI1wLHl8JRAXKjukyeMq+kVvjJiH9U7Z\n"
+            + "FC228tyRnecF\n"
+            + "-----END CERTIFICATE-----";
+
+    private static final String TEST_AOSP_SW_CERT_PEM =
+            "-----BEGIN CERTIFICATE-----\n"
+            + "MIIBtDCCAVugAwIBAgIIDBG23FfYPqowCgYIKoZIzj0EAwIwTzELMAkGA1UEBhMC\n"
+            + "VVMxEDAOBgNVBAoTB0FuZHJvaWQxLjAsBgNVBAMTJUFuZHJvaWQgS2V5c3RvcmUg\n"
+            + "U29mdHdhcmUgQXR0ZXN0YXRpb24wHhcNMjExMjMxMTYwMDAwWhcNMjIxMjMxMTYw\n"
+            + "MDAwWjBPMQswCQYDVQQGEwJVUzEQMA4GA1UEChMHQW5kcm9pZDEuMCwGA1UEAxMl\n"
+            + "QW5kcm9pZCBLZXlzdG9yZSBTb2Z0d2FyZSBBdHRlc3RhdGlvbjBZMBMGByqGSM49\n"
+            + "AgEGCCqGSM49AwEHA0IABJ2w0GVd14v4K+13t7QtQ2ZN9K4S3h9lJqHAS3aacZk6\n"
+            + "8Q++pZ+JPN/HakPYQGzh9rsDYXPI7922iuCyPFTSMqajITAfMB0GA1UdDgQWBBTg\n"
+            + "mUKNhvZH01wRNCCFC2143sZBpDAKBggqhkjOPQQDAgNHADBEAiAVIBTG/tEJ3Nd8\n"
+            + "D6Ry59kCUm9AYPfCTaKiEZtjk8hGJQIgSW9K/p1xqyPA8ERkNRk4NVfe7k+3mUGz\n"
+            + "hzpbHpMVO6k=\n"
+            + "-----END CERTIFICATE-----";
+
+    private static void reproduceFalseGreensAndHardeningGaps() {
+        // ---- Module A: KeyboxInspector, TrickyStoreConfigProbe & Attestation chain ---------
+        String validXml = "<AndroidAttestation><Keybox><Key algorithm=\"ecdsa\">"
+                + "<CertificateChain><NumberOfCertificates>1</NumberOfCertificates>"
+                + "<Certificate format=\"pem\">\n    "
+                + TEST_HW_CERT_PEM.replace("\n", "\n    ")
+                + "\n</Certificate></CertificateChain></Key></Keybox></AndroidAttestation>";
+        long oct2024 = 1730000000000L;
+        long sep2020 = 1600000000000L;
+        long jul2036 = 2100000000000L;
+        long jun2022 = 1655000000000L;
+
+        KeyboxInspector.KeyboxReport cleanKb = KeyboxInspector.inspectXml(
+                validXml.getBytes(java.nio.charset.StandardCharsets.UTF_8), oct2024);
+        check("KeyboxInspector parses indented XML PEM cleanly",
+                !cleanKb.hasBom && !cleanKb.hasDoctype && cleanKb.certCount == 1
+                        && !cleanKb.aospSoftwareChain && !cleanKb.anyExpired
+                        && !cleanKb.anyNotYetValid && cleanKb.parseError.isEmpty(),
+                cleanKb.parseError);
+
+        byte[] xmlBytes = validXml.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        byte[] bomBytes = new byte[xmlBytes.length + 3];
+        bomBytes[0] = (byte) 0xEF;
+        bomBytes[1] = (byte) 0xBB;
+        bomBytes[2] = (byte) 0xBF;
+        System.arraycopy(xmlBytes, 0, bomBytes, 3, xmlBytes.length);
+        KeyboxInspector.KeyboxReport bomKb = KeyboxInspector.inspectXml(bomBytes, oct2024);
+        check("KeyboxInspector detects raw 0xEF 0xBB 0xBF UTF-8 BOM", bomKb.hasBom);
+
+        KeyboxInspector.KeyboxReport xxeKb = KeyboxInspector.inspectXml(
+                ("<!DOCTYPE foo [<!ENTITY xxe SYSTEM \"file:///etc/passwd\">]>" + validXml)
+                        .getBytes(java.nio.charset.StandardCharsets.UTF_8), oct2024);
+        check("KeyboxInspector blocks DOCTYPE/ENTITY XXE declarations",
+                xxeKb.hasDoctype && !xxeKb.parseError.isEmpty());
+
+        KeyboxInspector.KeyboxReport expiredKb = KeyboxInspector.inspectXml(xmlBytes, jul2036);
+        KeyboxInspector.KeyboxReport futureKb = KeyboxInspector.inspectXml(xmlBytes, sep2020);
+        check("KeyboxInspector detects expired and not-yet-valid X.509 certificates",
+                expiredKb.anyExpired && !expiredKb.anyNotYetValid
+                        && futureKb.anyNotYetValid && !futureKb.anyExpired);
+
+        String aospXml = "<AndroidAttestation><Certificate format=\"pem\">"
+                + TEST_AOSP_SW_CERT_PEM + "</Certificate></AndroidAttestation>";
+        KeyboxInspector.KeyboxReport aospKb = KeyboxInspector.inspectXml(
+                aospXml.getBytes(java.nio.charset.StandardCharsets.UTF_8), jun2022);
+        check("KeyboxInspector identifies AOSP Software Attestation chain",
+                aospKb.aospSoftwareChain && !aospKb.anyExpired && aospKb.certCount == 1);
+
+        check("KeyboxInspector.validateTargets requires ! suffix on vending and gms",
+                KeyboxInspector.validateTargets(
+                        "# comment\ncom.android.vending!\ncom.google.android.gms!\n").isEmpty()
+                        && !KeyboxInspector.validateTargets(
+                                "com.android.vending\ncom.google.android.gms!\n").isEmpty()
+                        && !KeyboxInspector.validateTargets(
+                                "com.android.vending?\ncom.google.android.gms?\n").isEmpty());
+
+        check("KeyboxInspector validates security_patch.txt and dangerous pif.prop flags",
+                KeyboxInspector.validateSecurityPatch("all=2025-03-01", "2025-03-01").isEmpty()
+                        && !KeyboxInspector.validateSecurityPatch("system=2024-01-01", "2025-03-01").isEmpty()
+                        && !KeyboxInspector.findDangerousPifFlags("spoofProvider=true\n").isEmpty()
+                        && !KeyboxInspector.findDangerousPifFlags("{\"spoofSignature\": \"1\"}").isEmpty()
+                        && KeyboxInspector.findDangerousPifFlags("spoofProvider=false\nspoofSignature=0").isEmpty());
+
+        expect("TrickyStoreConfigProbe returns UNKNOWN when uncollected",
+                new TrickyStoreConfigProbe().run(base().build()), Status.UNKNOWN, Reason.UNREADABLE);
+        expect("TrickyStoreConfigProbe returns INFO when collected absent",
+                new TrickyStoreConfigProbe().run(base()
+                        .prop(TrickyStoreConfigProbe.PROP_KEYBOX_XML, Text.of(""))
+                        .prop(TrickyStoreConfigProbe.PROP_TARGET_TXT, Text.of(""))
+                        .build()),
+                Status.INFO, Reason.ABSENT);
+        expect("TrickyStoreConfigProbe passes compliant keybox + target.txt + patch + pif",
+                new TrickyStoreConfigProbe().run(base()
+                        .capturedAt(oct2024)
+                        .prop("ro.build.version.security_patch", Text.of("2025-03-01"))
+                        .prop(TrickyStoreConfigProbe.PROP_KEYBOX_XML, Text.of(validXml))
+                        .prop(TrickyStoreConfigProbe.PROP_KEYBOX_HAS_BOM, Text.of("0"))
+                        .prop(TrickyStoreConfigProbe.PROP_TARGET_TXT,
+                                Text.of("com.android.vending!\ncom.google.android.gms!\n"))
+                        .prop(TrickyStoreConfigProbe.PROP_SECURITY_PATCH_TXT, Text.of("2025-03-01"))
+                        .prop(TrickyStoreConfigProbe.PROP_PIF_TXT,
+                                Text.of("SECURITY_PATCH=2025-03-01\nspoofProvider=false\n"))
+                        .build()),
+                Status.PASS, Reason.OK);
+        expect("TrickyStoreConfigProbe fails on UTF-8 BOM in keybox.xml",
+                new TrickyStoreConfigProbe().run(base()
+                        .capturedAt(oct2024)
+                        .prop(TrickyStoreConfigProbe.PROP_KEYBOX_XML, Text.of("\uFEFF" + validXml))
+                        .prop(TrickyStoreConfigProbe.PROP_TARGET_TXT,
+                                Text.of("com.android.vending!\ncom.google.android.gms!"))
+                        .build()),
+                Status.FAIL, Reason.UNPARSEABLE);
+        expect("TrickyStoreConfigProbe fails on expired keybox certificate",
+                new TrickyStoreConfigProbe().run(base()
+                        .capturedAt(jul2036)
+                        .prop(TrickyStoreConfigProbe.PROP_KEYBOX_XML, Text.of(validXml))
+                        .prop(TrickyStoreConfigProbe.PROP_TARGET_TXT,
+                                Text.of("com.android.vending!\ncom.google.android.gms!"))
+                        .build()),
+                Status.FAIL, Reason.INCONSISTENT);
+        expect("TrickyStoreConfigProbe fails on missing ! suffix in target.txt",
+                new TrickyStoreConfigProbe().run(base()
+                        .capturedAt(oct2024)
+                        .prop(TrickyStoreConfigProbe.PROP_KEYBOX_XML, Text.of(validXml))
+                        .prop(TrickyStoreConfigProbe.PROP_TARGET_TXT,
+                                Text.of("com.android.vending\ncom.google.android.gms!"))
+                        .build()),
+                Status.FAIL, Reason.INCONSISTENT);
+        expect("TrickyStoreConfigProbe fails on dangerous spoofProvider=true in pif.prop",
+                new TrickyStoreConfigProbe().run(base()
+                        .capturedAt(oct2024)
+                        .prop(TrickyStoreConfigProbe.PROP_PIF_TXT, Text.of("spoofProvider=true"))
+                        .build()),
+                Status.FAIL, Reason.INCONSISTENT);
+        expect("TrickyStoreConfigProbe warns on AOSP software attestation chain",
+                new TrickyStoreConfigProbe().run(base()
+                        .capturedAt(jun2022)
+                        .prop(TrickyStoreConfigProbe.PROP_KEYBOX_XML, Text.of(aospXml))
+                        .prop(TrickyStoreConfigProbe.PROP_TARGET_TXT,
+                                Text.of("com.android.vending!\ncom.google.android.gms!"))
+                        .build()),
+                Status.WARN, Reason.SUSPICIOUS);
+        expect("TrickyStoreConfigProbe warns on security_patch.txt drift",
+                new TrickyStoreConfigProbe().run(base()
+                        .capturedAt(oct2024)
+                        .prop("ro.build.version.security_patch", Text.of("2025-03-01"))
+                        .prop(TrickyStoreConfigProbe.PROP_KEYBOX_XML, Text.of(validXml))
+                        .prop(TrickyStoreConfigProbe.PROP_TARGET_TXT,
+                                Text.of("com.android.vending!\ncom.google.android.gms!"))
+                        .prop(TrickyStoreConfigProbe.PROP_SECURITY_PATCH_TXT, Text.of("2024-11-01"))
+                        .build()),
+                Status.WARN, Reason.INCONSISTENT);
+
+        AttestationFacts expiredChainFacts = new AttestationFacts(true, true, "TEE", 0,
+                true, true, 150000, 202503L, "[1, 704]", "ok", "abcd", "",
+                true, false, false, 3);
+        AttestationFacts aospRootFacts = new AttestationFacts(true, true, "TEE", 0,
+                true, true, 150000, 202503L, "[1, 704]", "ok", "abcd", "",
+                false, false, true, 4);
+        AttestationFacts patchYyyyMmDdFacts = new AttestationFacts(true, true, "TEE", 0,
+                true, true, 150000, 20250305L, "[1, 704]", "ok", "abcd", "",
+                false, false, false, 4);
+        expect("AttestationProbe fails when hardware cert chain is expired",
+                new AttestationProbe().run(base().platform(new PlatformFacts(
+                        true, expiredChainFacts, true, 0, true, true, true,
+                        Text.of("41"), Text.of("24"), false)).build()),
+                Status.FAIL, Reason.INCONSISTENT);
+        expect("AttestationProbe warns when chain is rooted in AOSP software key",
+                new AttestationProbe().run(base().platform(new PlatformFacts(
+                        true, aospRootFacts, true, 0, true, true, true,
+                        Text.of("41"), Text.of("24"), false)).build()),
+                Status.WARN, Reason.SUSPICIOUS);
+        expect("AttestationProbe warns when osPatchLevel disagrees with security_patch",
+                new AttestationProbe().run(platformBase()
+                        .prop("ro.build.version.security_patch", Text.of("2025-04-01"))
+                        .build()),
+                Status.WARN, Reason.INCONSISTENT);
+        expect("AttestationProbe passes when YYYYMMDD osPatchLevel matches YYYY-MM-DD security_patch",
+                new AttestationProbe().run(base()
+                        .prop("ro.build.version.security_patch", Text.of("2025-03-01"))
+                        .platform(new PlatformFacts(true, patchYyyyMmDdFacts, true, 0, true,
+                                true, true, Text.of("41"), Text.of("24"), false))
+                        .build()),
+                Status.PASS, Reason.OK);
+
+        // ---- Module B: VerifiedBoot, RestrictedProps, ProcessStealth, Mounts, Partitions ----
+        Snapshot contradictoryBoot = base()
+                .prop("ro.boot.flash.locked", Text.of("0"))
+                .prop("ro.boot.vbmeta.device_state", Text.of("locked"))
+                .prop("ro.boot.verifiedbootstate", Text.of("green"))
+                .build();
+        expect("contradictory flash.locked=0 + device_state=locked fails",
+                new VerifiedBootProbe().run(contradictoryBoot), Status.FAIL, Reason.INCONSISTENT);
+        expect("contradictory flash.locked=1 + device_state=unlocked fails",
+                new VerifiedBootProbe().run(base()
+                        .prop("ro.boot.flash.locked", Text.of("1"))
+                        .prop("ro.boot.vbmeta.device_state", Text.of("unlocked"))
+                        .prop("ro.boot.verifiedbootstate", Text.of("green"))
+                        .build()),
+                Status.FAIL, Reason.INCONSISTENT);
+        expect("disabled veritymode fails VerifiedBootProbe",
+                new VerifiedBootProbe().run(lockedBoot(base())
+                        .prop("ro.boot.veritymode", Text.of("disabled"))
+                        .build()),
+                Status.FAIL, Reason.INCONSISTENT);
+        expect("enforcing veritymode passes VerifiedBootProbe",
+                new VerifiedBootProbe().run(lockedBoot(base())
+                        .prop("ro.boot.veritymode", Text.of("enforcing"))
+                        .build()),
+                Status.PASS, Reason.OK);
+
+        expect("RestrictedPropsProbe fails on sticky service.adb.root=1",
+                new RestrictedPropsProbe().run(base()
+                        .prop("ro.debuggable", Text.of(""))
+                        .prop("service.adb.root", Text.of("1"))
+                        .build()),
+                Status.FAIL, Reason.PRESENT);
+        expect("RestrictedPropsProbe fails when /proc/config.gz is readable",
+                new RestrictedPropsProbe().run(base()
+                        .prop("sys.kernel.config_gz_readable", Text.of("1"))
+                        .build()),
+                Status.FAIL, Reason.PRESENT);
+        expect("RestrictedPropsProbe fails when KSU kernel_umount is DISABLED",
+                new RestrictedPropsProbe().run(base()
+                        .prop("ksu.feature.kernel_umount", Text.of("DISABLED"))
+                        .build()),
+                Status.FAIL, Reason.INCONSISTENT);
+        expect("RestrictedPropsProbe warns when dmesg_restrict=0 or selinux_hide=DISABLED",
+                new RestrictedPropsProbe().run(base()
+                        .prop("ro.debuggable", Text.of(""))
+                        .prop("sys.kernel.dmesg_restrict", Text.of("0"))
+                        .prop("ksu.feature.selinux_hide", Text.of("DISABLED"))
+                        .build()),
+                Status.WARN, Reason.SUSPICIOUS);
+        expect("RestrictedPropsProbe passes when kernel and KSU flags are hardened",
+                new RestrictedPropsProbe().run(base()
+                        .prop("ro.debuggable", Text.of(""))
+                        .prop("ro.secure", Text.of(""))
+                        .prop("service.adb.root", Text.of("0"))
+                        .prop("sys.kernel.config_gz_readable", Text.of("0"))
+                        .prop("sys.kernel.dmesg_restrict", Text.of("1"))
+                        .prop("sys.kernel.kptr_restrict", Text.of("2"))
+                        .prop("ksu.feature.kernel_umount", Text.of("ENABLED"))
+                        .prop("ksu.feature.selinux_hide", Text.of("ENABLED"))
+                        .build()),
+                Status.PASS, Reason.ABSENT);
+
+        String houdiniCleanMaps =
+                "7f8a0000-7f8a1000 rwxp 00000000 00:00 0\n"
+                + "7f8a1000-7f9f0000 r-xp 00000000 fe:01 12345 /system/lib64/libhoudini.so\n"
+                + "7fb00000-7fb10000 r-xp 00000000 fe:01 22222 /apex/com.android.art/lib64/libart.so\n";
+        String houdini8kMaps =
+                "7f89f000-7f8a1000 rwxp 00000000 00:00 0\n"
+                + "7f8a1000-7f9f0000 r-xp 00000000 fe:01 12345 /system/lib64/libhoudini.so\n";
+        String doubleRwxpHoudiniMaps =
+                "7f89f000-7f8a0000 rwxp 00000000 00:00 0\n"
+                + "7f8a0000-7f8a1000 rwxp 00000000 00:00 0\n"
+                + "7f8a1000-7f9f0000 r-xp 00000000 fe:01 12345 /system/lib64/libhoudini.so\n";
+        check("ProcessStealthInspector exempts single 0x1000 rwxp header adjacent to libhoudini.so",
+                ProcessStealthInspector.countSuspiciousRwxp(houdiniCleanMaps) == 0);
+        check("ProcessStealthInspector flags 0x2000 rwxp page before libhoudini.so",
+                ProcessStealthInspector.countSuspiciousRwxp(houdini8kMaps) == 1);
+        check("ProcessStealthInspector flags extra preceding 0x1000 rwxp page before Houdini header",
+                ProcessStealthInspector.countSuspiciousRwxp(doubleRwxpHoudiniMaps) == 1);
+        check("ProcessStealthInspector finds module leak tokens and mountinfo overlays",
+                ProcessStealthInspector.findMapsLeakTokens(
+                        "7f00-7f10 r-xp 0 00:00 0 /data/adb/modules/rezygisk/lib64/zygisk.so\n")
+                        .contains("rezygisk")
+                        && !ProcessStealthInspector.findMountInfoLeaks(
+                                "92 31 0:44 / /product/app ro,relatime - overlay KSU ro,lowerdir=/data/adb/modules/x")
+                                .isEmpty());
+        expect("ProcessStealthProbe passes clean maps with Houdini 4KB header",
+                new ProcessStealthProbe().run(base()
+                        .prop(ProcessStealthProbe.PROP_VENDING_MAPS, Text.of(houdiniCleanMaps))
+                        .build()),
+                Status.PASS, Reason.OK);
+        expect("ProcessStealthProbe fails on 8KB rwxp or mountinfo leak",
+                new ProcessStealthProbe().run(base()
+                        .prop(ProcessStealthProbe.PROP_VENDING_MAPS, Text.of(houdini8kMaps))
+                        .prop(ProcessStealthProbe.PROP_TARGET_MOUNTINFO, Text.of(
+                                "92 31 0:44 / /system_ext/bin ro - overlay APatch ro,lowerdir=/data/adb/ap"))
+                        .build()),
+                Status.FAIL, Reason.PRESENT);
+
+        Snapshot productKsuMount = base()
+                .mounts(Arrays.asList(mount("KSU", "/product/app", "overlay", "ro,seclabel")), true)
+                .build();
+        expect("KSU overlay on /product/app fails",
+                new MountStateProbe().run(productKsuMount), Status.FAIL, Reason.PRESENT);
+        expect("stock /apex tmpfs mount passes MountStateProbe",
+                new MountStateProbe().run(base()
+                        .mounts(Arrays.asList(
+                                mount("tmpfs", "/apex", "tmpfs", "ro,seclabel,nosuid,nodev"),
+                                mount("/dev/block/dm-1", "/system", "erofs", "ro,seclabel")), true)
+                        .build()),
+                Status.PASS, Reason.OK);
+
+        Snapshot vendorDlkmTestKeys = base()
+                .prop("ro.vendor_dlkm.build.fingerprint", Text.of(
+                        "samsung/dm3qzhw/dm3q:14/UP1A.231005.007/S928BXXU4CXK1:userdebug/test-keys"))
+                .build();
+        expect("vendor_dlkm userdebug/test-keys fails",
+                new PartitionFingerprintProbe().run(vendorDlkmTestKeys), Status.FAIL, Reason.INCONSISTENT);
+        expect("all 9 partitions including system_ext and *_dlkm agree",
+                new PartitionFingerprintProbe().run(base()
+                        .prop("ro.system.build.fingerprint", Text.of(SAMSUNG_FINGERPRINT))
+                        .prop("ro.system_ext.build.fingerprint", Text.of(SAMSUNG_FINGERPRINT))
+                        .prop("ro.product.build.fingerprint", Text.of(SAMSUNG_FINGERPRINT))
+                        .prop("ro.vendor.build.fingerprint", Text.of(SAMSUNG_FINGERPRINT))
+                        .prop("ro.odm.build.fingerprint", Text.of(SAMSUNG_FINGERPRINT))
+                        .prop("ro.bootimage.build.fingerprint", Text.of(SAMSUNG_FINGERPRINT))
+                        .prop("ro.system_dlkm.build.fingerprint", Text.of(SAMSUNG_FINGERPRINT))
+                        .prop("ro.vendor_dlkm.build.fingerprint", Text.of(SAMSUNG_FINGERPRINT))
+                        .prop("ro.odm_dlkm.build.fingerprint", Text.of(SAMSUNG_FINGERPRINT))
+                        .build()),
+                Status.PASS, Reason.OK);
+
+        Snapshot nemuResidue = base()
+                .prop("ro.build.version.nemux", Text.of("15.0.0"))
+                .build();
+        expect("ro.build.version.nemux residue fails",
+                new EmulatorSignatureProbe().run(nemuResidue), Status.FAIL, Reason.SUSPICIOUS);
+        expect("ro.kernel.qemu=1 fails while ro.kernel.qemu=0 passes",
+                new EmulatorSignatureProbe().run(base()
+                        .prop("ro.kernel.qemu", Text.of("1")).build()),
+                Status.FAIL, Reason.SUSPICIOUS);
+        expect("ro.kernel.qemu=0 passes EmulatorSignatureProbe",
+                new EmulatorSignatureProbe().run(base()
+                        .prop("ro.kernel.qemu", Text.of("0")).build()),
+                Status.PASS, Reason.ABSENT);
+
+        java.nio.file.Path emuPath = java.nio.file.Paths.get("assets", "catalog", "emulator-signatures.txt");
+        if (!java.nio.file.Files.isRegularFile(emuPath)) {
+            emuPath = java.nio.file.Paths.get("app", "assets", "catalog", "emulator-signatures.txt");
+        }
+        try {
+            String emuText = new String(java.nio.file.Files.readAllBytes(emuPath),
+                    java.nio.charset.StandardCharsets.UTF_8);
+            Map<String, String> emuMap = new LinkedHashMap<String, String>();
+            emuMap.put(Tables.EMULATOR_SIGNATURES, emuText);
+            List<String> sigs = Tables.parse(emuMap).emulatorSignatures();
+            check("emulator-signatures.txt includes modern emulators (nemu/mumu/ldplayer/waydroid/redroid/cuttlefish)",
+                    sigs.contains("nemu") && sigs.contains("mumu") && sigs.contains("ldplayer")
+                            && sigs.contains("waydroid") && sigs.contains("redroid")
+                            && sigs.contains("cuttlefish"),
+                    sigs.toString());
+        } catch (Exception e) {
+            check("emulator-signatures.txt readable", false, e.toString());
+        }
+
+        // ---- Module C: Fail-Closed IpGuardPolicy, Cloudflare Trace, TUN, NAT/DNS, SIM -------
+        IpGuardPolicy.Config defIpCfg = IpGuardPolicy.Config.defaults();
+        Set<String> restSet = new LinkedHashSet<String>(Arrays.asList("CN", "HK"));
+        IpGuardPolicy.Verdict holdV = IpGuardPolicy.evaluateUnverifiedEgress(
+                BodyguardPolicy.MODE_BLOCK_KILL, defIpCfg, "US", true, true, restSet);
+        IpGuardPolicy.Verdict dropOnUnv = IpGuardPolicy.evaluateUnverifiedEgress(
+                BodyguardPolicy.MODE_BLOCK_KILL, defIpCfg, "US", true, false, restSet);
+        IpGuardPolicy.Verdict obsOnUnv = IpGuardPolicy.evaluateUnverifiedEgress(
+                BodyguardPolicy.MODE_OBSERVE, defIpCfg, "US", true, true, restSet);
+        check("IpGuardPolicy Fail-Closed holds temporary gate when liveIso is empty in BLOCK_KILL",
+                holdV.isHold() && "egress:unverified".equals(holdV.signalKey)
+                        && IpGuardPolicy.shouldHoldGateOnUnverifiedEgress(
+                                BodyguardPolicy.MODE_BLOCK_KILL, defIpCfg, "")
+                        && !IpGuardPolicy.shouldHoldGateOnUnverifiedEgress(
+                                BodyguardPolicy.MODE_BLOCK_KILL, defIpCfg, "US")
+                        && dropOnUnv.isKill()
+                        && obsOnUnv.isAllow(),
+                holdV.action + "/" + dropOnUnv.action + "/" + obsOnUnv.action);
+
+        String blockCmd = IpGuardPolicy.shellBlockUidCommand("com.anthropic.claude");
+        String unblockCmd = IpGuardPolicy.shellUnblockUidCommand("com.anthropic.claude");
+        String notifCmd = IpGuardPolicy.shellPostNotificationCommand(
+                "Claude $(reboot)", "cw_tag`id`", "Held $HOME 'quote' \"dbl\"");
+        check("IpGuardPolicy iptables scripts probe adaptive -w 2 xtables lock wait",
+                blockCmd.contains("-w 2") && unblockCmd.contains("-w 2")
+                        && IpGuardPolicy.shellUnblockAllCommand().contains("-w 2"));
+        check("IpGuardPolicy notification command single-quotes payloads against $ and backtick expansion",
+                notifCmd.startsWith("su 2000 -c '") && !notifCmd.contains("su 2000 -c \"")
+                        && notifCmd.contains("'Claude $(reboot)'")
+                        && notifCmd.contains("'cw_tag`id`'"),
+                notifCmd);
+
+        String[] cfParsed = NetworkRules.parseCloudflareTrace(
+                "fl=29f18\nh=www.cloudflare.com\nip=203.0.113.42\nloc=jp\ntls=TLSv1.3\n");
+        String[] cfUnknown = NetworkRules.parseCloudflareTrace("ip=2001:db8::1\nloc=XX\n");
+        check("parseCloudflareTrace extracts IPv4/IPv6 ip and 2-letter loc while rejecting loc=XX",
+                "203.0.113.42".equals(cfParsed[0]) && "JP".equals(cfParsed[1])
+                        && "2001:db8::1".equals(cfUnknown[0]) && "".equals(cfUnknown[1]));
+
+        Snapshot metaTun = base()
+                .network(netFacts(true, false, Arrays.asList("wlan0", "Meta"),
+                        Text.of(""), -1, false, true))
+                .build();
+        expect("modern Meta TUN fails VpnTunnelProbe",
+                new VpnTunnelProbe().run(metaTun), Status.FAIL, Reason.PRESENT);
+        expect("sing-box and flclash TUNs fail VpnTunnelProbe while cellular rmnet passes",
+                new VpnTunnelProbe().run(base().network(netFacts(true, false,
+                        Arrays.asList("rmnet_data0", "sing-box0"), Text.of(""), -1, false, true)).build()),
+                Status.FAIL, Reason.PRESENT);
+
+        Snapshot qemuNat = base()
+                .network(new NetworkFacts(true, true, "", false,
+                        Arrays.asList("wlan0"), Arrays.asList("wlan0  10.0.2.15"),
+                        Text.of(""), -1, false))
+                .build();
+        expect("QEMU NAT 10.0.2.15 fails InterfaceAddressProbe",
+                new InterfaceAddressProbe().run(qemuNat), Status.FAIL, Reason.SUSPICIOUS);
+        expect("VirtualBox ULA fd17:625c:f037 fails InterfaceAddressProbe",
+                new InterfaceAddressProbe().run(base().network(new NetworkFacts(true, true, "", false,
+                        Arrays.asList("eth0"), Arrays.asList("eth0  fd17:625c:f037:2::15"),
+                        Text.of(""), -1, false)).build()),
+                Status.FAIL, Reason.SUSPICIOUS);
+        expect("Fake-IP 198.18.0.1 or domestic DNS 222.201.x warns InterfaceAddressProbe",
+                new InterfaceAddressProbe().run(base()
+                        .prop("net.dns1", Text.of("222.201.130.30"))
+                        .network(new NetworkFacts(true, true, "", false,
+                                Arrays.asList("wlan0"), Arrays.asList("wlan0  192.168.1.25"),
+                                Text.of(""), -1, false))
+                        .build()),
+                Status.WARN, Reason.PRESENT);
+        expect("Normal LAN IP 10.0.2.150 stays informational OK",
+                new InterfaceAddressProbe().run(base().network(new NetworkFacts(true, true, "", false,
+                        Arrays.asList("wlan0"), Arrays.asList("wlan0  10.0.2.150"),
+                        Text.of(""), -1, false)).build()),
+                Status.INFO, Reason.OK);
+
+        Map<String, String> usRaw = new LinkedHashMap<String, String>();
+        usRaw.put(Tables.MCC, "310=us\n302=ca\n505=au\n");
+        usRaw.put(Tables.CARRIERS, "310260=t-mobile|tmobile\n302220=telus\n50501=telstra\n");
+        Tables multiTzTables = Tables.parse(usRaw);
+        Snapshot usWithCnTz = Snapshot.builder()
+                .tables(multiTzTables)
+                .sim(new SimValues(Text.of("310260"), Text.of("us"), Text.of("us"),
+                        Text.of("T-Mobile"), "us", 8, 1))
+                .build();
+        expect("US SIM with UTC+8 warns SimCoherenceProbe",
+                new SimCoherenceProbe().run(usWithCnTz), Status.WARN, Reason.INCONSISTENT);
+        expect("US SIM with America/Los_Angeles (-8) passes SimCoherenceProbe",
+                new SimCoherenceProbe().run(Snapshot.builder().tables(multiTzTables)
+                        .sim(new SimValues(Text.of("310260"), Text.of("us"), Text.of("us"),
+                                Text.of("T-Mobile"), "us", -8, 1)).build()),
+                Status.PASS, Reason.OK);
+        expect("US SIM with America/New_York EDT (-4) passes SimCoherenceProbe",
+                new SimCoherenceProbe().run(Snapshot.builder().tables(multiTzTables)
+                        .sim(new SimValues(Text.of("310260"), Text.of("us"), Text.of("us"),
+                                Text.of("T-Mobile"), "us", -4, 1)).build()),
+                Status.PASS, Reason.OK);
+        expect("US SIM with mismatched networkCountryIso=cn warns SimCoherenceProbe",
+                new SimCoherenceProbe().run(Snapshot.builder().tables(multiTzTables)
+                        .sim(new SimValues(Text.of("310260"), Text.of("us"), Text.of("cn"),
+                                Text.of("T-Mobile"), "us", -5, 1)).build()),
+                Status.WARN, Reason.INCONSISTENT);
+        check("TzCatalog covers multi-zone countries US/CA/AU/GB/JP/CN accurately",
+                TzCatalog.isOffsetPlausibleForIso("US", -10)
+                        && TzCatalog.isOffsetPlausibleForIso("US", -4)
+                        && !TzCatalog.isOffsetPlausibleForIso("US", 0)
+                        && TzCatalog.isOffsetPlausibleForIso("CA", -3)
+                        && TzCatalog.isOffsetPlausibleForIso("AU", 11)
+                        && TzCatalog.isOffsetPlausibleForIso("GB", 1)
+                        && !TzCatalog.isOffsetPlausibleForIso("JP", 8));
+
+        String iccidUs = SimIdentitySynth.synthesizeIccid("310260", 42L);
+        String iccidCa = SimIdentitySynth.synthesizeIccid("302220", 42L);
+        String imsiUs = SimIdentitySynth.synthesizeImsi("310260", 42L);
+        String imsiJp = SimIdentitySynth.synthesizeImsi("44010", 42L);
+        char badLast = iccidUs.charAt(19) == '0' ? '1' : '0';
+        String corruptedIccid = iccidUs.substring(0, 19) + badLast;
+        check("SimIdentitySynth generates deterministic 20-digit Luhn-valid 89... ICCIDs",
+                SimIdentitySynth.isValidIccid(iccidUs)
+                        && SimIdentitySynth.isValidIccid(iccidCa)
+                        && !SimIdentitySynth.isValidIccid(corruptedIccid)
+                        && iccidUs.equals(SimIdentitySynth.synthesizeIccid("310260", 42L))
+                        && !iccidUs.equals(iccidCa),
+                iccidUs);
+        check("SimIdentitySynth generates 15-digit IMSIs and valid 6-digit NA/IN fallback MCCMNCs",
+                imsiUs.length() == 15 && imsiUs.startsWith("310260")
+                        && imsiJp.length() == 15 && imsiJp.startsWith("44010")
+                        && "302220".equals(SimIdentitySynth.fallbackMccMnc("302"))
+                        && "310260".equals(SimIdentitySynth.fallbackMccMnc("310-316"))
+                        && "405874".equals(SimIdentitySynth.fallbackMccMnc("404/405"))
+                        && "44001".equals(SimIdentitySynth.fallbackMccMnc("440")));
+
+        java.nio.file.Path carriersPath = java.nio.file.Paths.get("assets", "catalog", "carriers.txt");
+        if (!java.nio.file.Files.isRegularFile(carriersPath)) {
+            carriersPath = java.nio.file.Paths.get("app", "assets", "catalog", "carriers.txt");
+        }
+        try {
+            String carriersText = new String(java.nio.file.Files.readAllBytes(carriersPath),
+                    java.nio.charset.StandardCharsets.UTF_8);
+            Map<String, String> cMap = new LinkedHashMap<String, String>();
+            cMap.put(Tables.CARRIERS, carriersText);
+            Map<String, String> parsedCarriers = Tables.parse(cMap).carrierKeywords();
+            boolean all5Or6Digits = !parsedCarriers.isEmpty();
+            for (String opKey : parsedCarriers.keySet()) {
+                if (!opKey.matches("\\d{5,6}")) {
+                    all5Or6Digits = false;
+                }
+            }
+            check("carriers.txt has only valid 5/6-digit MCCMNCs including Canada 302 and India 404/405",
+                    all5Or6Digits
+                            && parsedCarriers.containsKey("302220")
+                            && parsedCarriers.containsKey("302610")
+                            && parsedCarriers.containsKey("302720")
+                            && parsedCarriers.containsKey("40445")
+                            && parsedCarriers.containsKey("405874"));
+        } catch (Exception e) {
+            check("carriers.txt readable", false, e.toString());
+        }
+
+        // ---- Module D: RootScript SSAID injection defense & 0755 atomic config writes -------
+        String hardenedRestore = RootScript.restoreSsaid("0", "com.anthropic.claude");
+        check("RootScript.restoreSsaid validates hex SSAID and escapes package dots in sed",
+                hardenedRestore.contains("[!0-9a-fA-F]")
+                        && hardenedRestore.contains("/com\\.anthropic\\.claude/s/")
+                        && !hardenedRestore.contains("'"),
+                hardenedRestore);
+        boolean rejectedBadPkg = false;
+        try {
+            RootScript.restoreSsaid("0", "com.app/s/.*/x/e;id");
+        } catch (IllegalArgumentException expected) {
+            rejectedBadPkg = true;
+        }
+        boolean rejectedBadUser = false;
+        try {
+            RootScript.restoreSsaid("0;id", "com.anthropic.claude");
+        } catch (IllegalArgumentException expected) {
+            rejectedBadUser = true;
+        }
+        check("RootScript rejects shell/sed injection in user and package parameters",
+                rejectedBadPkg && rejectedBadUser);
+
+        String atomicCfg = RootScript.atomicWriteBase64(
+                "/data/local/tmp/claudewilson", "/data/local/tmp/claudewilson/claude.json",
+                "e30=", true);
+        String atomicGuard = RootScript.atomicWriteToken(
+                "/data/local/tmp/claudewilson", "/data/local/tmp/claudewilson/guard.mode",
+                "BLOCK_KILL", true);
+        check("RootScript atomic config writers use chmod 0755 + .tmp.$$ + chmod 0644 + mv -f without 777",
+                !atomicCfg.contains("777") && !atomicGuard.contains("777")
+                        && atomicCfg.contains("chmod 0755") && atomicCfg.contains(".tmp.$$")
+                        && atomicCfg.contains("chmod 0644") && atomicCfg.contains("mv -f")
+                        && atomicGuard.contains("chmod 0755") && atomicGuard.contains(".tmp.$$")
+                        && atomicGuard.contains("chmod 0644") && atomicGuard.contains("mv -f"));
     }
 
     // ---- harness -----------------------------------------------------------------------

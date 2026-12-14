@@ -23,11 +23,26 @@ public final class AttestationFacts {
     private final String deviceProps;
     private final String challenge;
     private final String error;
+    private final boolean chainExpired;
+    private final boolean chainNotYetValid;
+    private final boolean aospSoftwareRoot;
+    private final int chainLength;
 
     public AttestationFacts(boolean collected, boolean available, String securityLevel,
                             int verifiedBoot, boolean rootOfTrust, boolean deviceLocked,
                             int osVersion, long osPatchLevel, String teeTags, String deviceProps,
                             String challenge, String error) {
+        this(collected, available, securityLevel, verifiedBoot, rootOfTrust, deviceLocked,
+                osVersion, osPatchLevel, teeTags, deviceProps, challenge, error,
+                false, false, false, 0);
+    }
+
+    public AttestationFacts(boolean collected, boolean available, String securityLevel,
+                            int verifiedBoot, boolean rootOfTrust, boolean deviceLocked,
+                            int osVersion, long osPatchLevel, String teeTags, String deviceProps,
+                            String challenge, String error,
+                            boolean chainExpired, boolean chainNotYetValid,
+                            boolean aospSoftwareRoot, int chainLength) {
         this.collected = collected;
         this.available = available;
         this.securityLevel = nz(securityLevel);
@@ -40,6 +55,10 @@ public final class AttestationFacts {
         this.deviceProps = nz(deviceProps);
         this.challenge = nz(challenge);
         this.error = nz(error);
+        this.chainExpired = chainExpired;
+        this.chainNotYetValid = chainNotYetValid;
+        this.aospSoftwareRoot = aospSoftwareRoot;
+        this.chainLength = Math.max(0, chainLength);
     }
 
     public static AttestationFacts failed(String error) {
@@ -91,7 +110,7 @@ public final class AttestationFacts {
 
     /**
      * Rendered attestation-id declarations, e.g. {@code brand=Google model=husky serial=***1234}.
-     * Entries the TEE did not claim carry a {@code (sw)} suffix — only those can be overridden
+     * Entries the TEE did not claim carry a {@code (sw)} suffix -- only those can be overridden
      * by an injection layer; TEE-claimed values are hardware truth a server can cross-check.
      */
     public String deviceProps() {
@@ -108,5 +127,21 @@ public final class AttestationFacts {
 
     public boolean softwareLevel() {
         return "software".equals(securityLevel);
+    }
+
+    public boolean chainExpired() {
+        return chainExpired;
+    }
+
+    public boolean chainNotYetValid() {
+        return chainNotYetValid;
+    }
+
+    public boolean aospSoftwareRoot() {
+        return aospSoftwareRoot;
+    }
+
+    public int chainLength() {
+        return chainLength;
     }
 }

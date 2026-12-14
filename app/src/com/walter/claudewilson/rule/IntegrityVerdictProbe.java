@@ -38,16 +38,23 @@ public final class IntegrityVerdictProbe implements Probe {
         Text flashLocked = snapshot.prop("ro.boot.flash.locked");
         Text verifiedBoot = snapshot.prop("ro.boot.verifiedbootstate");
         Text deviceState = snapshot.prop("ro.boot.vbmeta.device_state");
-        if (!flashLocked.isReadable() && !verifiedBoot.isReadable()) {
+        Text verityMode = snapshot.prop("ro.boot.veritymode");
+        if (!flashLocked.isReadable() && !verifiedBoot.isReadable()
+                && !deviceState.isReadable() && !verityMode.isReadable()) {
             return Finding.of(id(), layer(), field(), Status.UNKNOWN, Reason.UNREADABLE,
                     "ro.boot.* not collected");
         }
-        boolean locked = "1".equals(flashLocked.value())
-                || "locked".equals(deviceState.value());
-        boolean green = "green".equals(verifiedBoot.value());
-        boolean unlocked = "orange".equals(verifiedBoot.value())
-                || "yellow".equals(verifiedBoot.value())
-                || ("0".equals(flashLocked.value()) && !locked);
+        boolean explicitUnlocked = "0".equals(flashLocked.value())
+                || "unlocked".equalsIgnoreCase(deviceState.value())
+                || "orange".equalsIgnoreCase(verifiedBoot.value())
+                || "yellow".equalsIgnoreCase(verifiedBoot.value())
+                || "red".equalsIgnoreCase(verifiedBoot.value())
+                || (verityMode.isReadable() && !verityMode.isEmpty()
+                        && !"enforcing".equalsIgnoreCase(verityMode.value()));
+        boolean locked = !explicitUnlocked && ("1".equals(flashLocked.value())
+                || "locked".equalsIgnoreCase(deviceState.value()));
+        boolean green = "green".equalsIgnoreCase(verifiedBoot.value());
+        boolean unlocked = explicitUnlocked;
         AttestationFacts attestation = snapshot.platform().attestation();
         boolean microg = snapshot.platform().microg();
         String observed = "lock=" + flashLocked.value() + " vb=" + verifiedBoot.value()

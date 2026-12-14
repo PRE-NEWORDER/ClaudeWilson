@@ -14,3 +14,11 @@ ttvm
 andy
 droid4x
 simulator
+nemu
+mumu
+ldplayer
+memu
+waydroid
+redroid
+cuttlefish
+vsoc

@@ -12,7 +12,7 @@ final class ShellNetworkProbe implements Runnable {
     private static final int TASK_V6 = 3;
     private static final int TASK_UDP = 4;
     private static final int TASK_QUICK_IPINFO = 5;
-    private static final int TASK_QUICK_IPAPI = 6;
+    private static final int TASK_QUICK_CFTRACE = 6;
 
     private final int task;
     private final Object raceLock;
@@ -33,15 +33,16 @@ final class ShellNetworkProbe implements Runnable {
         this.raceDone = raceDone;
     }
 
-    // All endpoints are neutral whoami/geoip services. Whitelist is by host
-    // suffix — redirects re-checked, nothing else can ever be fetched.
+    // All endpoints are neutral HTTPS whoami/geoip services. Whitelist is by host
+    // suffix -- redirects re-checked, plaintext HTTP rejected.
     private static final String[] NET_HOSTS = {
-            "ipinfo.io", "ip-api.com", "ipify.org", "icanhazip.com", "ident.me"};
+            "ipinfo.io", "cloudflare.com", "ipify.org", "icanhazip.com", "ident.me"};
 
     static String httpGet(String url) throws Exception {
         return httpGet(url, 4000, 4500);
     }
 
+    @SuppressWarnings("deprecation")
     static String httpGet(String url, int connectMs, int readMs) throws Exception {
         java.net.HttpURLConnection c = (java.net.HttpURLConnection)
                 new java.net.URL(url).openConnection();
@@ -49,6 +50,9 @@ final class ShellNetworkProbe implements Runnable {
         c.setReadTimeout(readMs);
         c.setInstanceFollowRedirects(false);
         for (int hops = 0; hops < 4; hops++) {
+            if (!"https".equalsIgnoreCase(c.getURL().getProtocol())) {
+                throw new SecurityException("plaintext HTTP forbidden: " + c.getURL().getProtocol());
+            }
             String host = c.getURL().getHost().toLowerCase(java.util.Locale.ROOT);
             boolean ok = false;
             for (String h : NET_HOSTS) if (host.equals(h) || host.endsWith("." + h)) ok = true;
@@ -88,18 +92,16 @@ final class ShellNetworkProbe implements Runnable {
         return m.find() && "true".equals(m.group(1));
     }
 
-    /** First "country" field of an ipinfo/ip-api lookup for an arbitrary IP (v4 or v6). */
+    /** Parses Cloudflare {@code /cdn-cgi/trace} body into {@code [ip, cc]}. */
+    static String[] parseCloudflareTrace(String body) {
+        return com.walter.claudewilson.model.NetworkRules.parseCloudflareTrace(body);
+    }
+
+    /** First "country" field of an HTTPS ipinfo lookup for an arbitrary IP (v4 or v6). */
     static String geoOf(String ip) {
         try {
             String cc = jfield(httpGet("https://ipinfo.io/" + ip + "/json", 3000, 3500), "country");
             if (!cc.isEmpty()) return cc;
-        } catch (Throwable ignored) {
-        }
-        try {
-            String j = httpGet("http://ip-api.com/json/" + ip + "?fields=status,countryCode", 3000, 3500);
-            if ("success".equals(jfield(j, "status"))) {
-                return jfield(j, "countryCode");
-            }
         } catch (Throwable ignored) {
         }
         return "";
@@ -212,8 +214,8 @@ final class ShellNetworkProbe implements Runnable {
             case TASK_QUICK_IPINFO:
                 runQuickIpinfo();
                 break;
-            case TASK_QUICK_IPAPI:
-                runQuickIpapi();
+            case TASK_QUICK_CFTRACE:
+                runQuickCloudflareTrace();
                 break;
             default:
                 break;
@@ -232,21 +234,12 @@ final class ShellNetworkProbe implements Runnable {
             egOrg = jfield(j, "org");
         } catch (Throwable ignored) {
         }
-        if (egIp.isEmpty() || egCc.isEmpty() || egOrg.isEmpty()) {
+        if (egIp.isEmpty() || egCc.isEmpty()) {
             try {
-                String j = httpGet("http://ip-api.com/json/?fields=status,query,"
-                        + "countryCode,city,timezone,as,isp,org,proxy,hosting", 4000, 4500);
-                if ("success".equals(jfield(j, "status"))) {
-                    if (egIp.isEmpty()) egIp = jfield(j, "query");
-                    if (egCc.isEmpty()) egCc = jfield(j, "countryCode");
-                    if (egCity.isEmpty()) egCity = jfield(j, "city");
-                    if (egTz.isEmpty()) egTz = jfield(j, "timezone");
-                    if (egOrg.isEmpty()) egOrg = jfield(j, "as");
-                    if (egOrg.isEmpty()) egOrg = jfield(j, "isp");
-                    if (egOrg.isEmpty()) egOrg = jfield(j, "org");
-                    hosting = jbool(j, "hosting");
-                    proxy = jbool(j, "proxy");
-                }
+                String trace = httpGet("https://www.cloudflare.com/cdn-cgi/trace", 3500, 4000);
+                String[] cf = parseCloudflareTrace(trace);
+                if (egIp.isEmpty()) egIp = cf[0];
+                if (egCc.isEmpty()) egCc = cf[1];
             } catch (Throwable ignored) {
             }
         }
@@ -404,24 +397,22 @@ final class ShellNetworkProbe implements Runnable {
         publishRaceResult(ip, cc);
     }
 
-    private void runQuickIpapi() {
+    private void runQuickCloudflareTrace() {
         String ip = "";
         String cc = "";
         try {
-            String j = httpGet("http://ip-api.com/json/?fields=status,query,countryCode",
-                    2000, 2200);
-            if ("success".equals(jfield(j, "status"))) {
-                ip = jfield(j, "query");
-                cc = jfield(j, "countryCode");
-            }
+            String trace = httpGet("https://www.cloudflare.com/cdn-cgi/trace", 2000, 2200);
+            String[] parsed = parseCloudflareTrace(trace);
+            ip = parsed[0];
+            cc = parsed[1];
         } catch (Throwable ignored) {
         }
         publishRaceResult(ip, cc);
     }
 
     /**
-     * Concurrent dual-source egress race (ipinfo.io vs ip-api.com): returns {@code [ip, cc]} as
-     * soon as the first valid 2-letter country code arrives (typically 150-300ms).
+     * Concurrent dual-TLS egress race (ipinfo.io vs cloudflare.com/cdn-cgi/trace): returns
+     * {@code [ip, cc]} as soon as the first valid 2-letter country code arrives.
      */
     static String[] egressQuickRace(long maxWaitMs) {
         final Object lock = new Object();
@@ -429,7 +420,7 @@ final class ShellNetworkProbe implements Runnable {
         final int[] done = new int[]{0};
         Thread t1 = new Thread(new ShellNetworkProbe(TASK_QUICK_IPINFO, lock, winner, done),
                 "np-q1");
-        Thread t2 = new Thread(new ShellNetworkProbe(TASK_QUICK_IPAPI, lock, winner, done),
+        Thread t2 = new Thread(new ShellNetworkProbe(TASK_QUICK_CFTRACE, lock, winner, done),
                 "np-q2");
         t1.setDaemon(true);
         t2.setDaemon(true);

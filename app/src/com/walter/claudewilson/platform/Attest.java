@@ -4,6 +4,8 @@ import android.content.Context;
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProperties;
 
+import com.walter.claudewilson.model.KeyboxInspector;
+
 import java.security.KeyPairGenerator;
 import java.security.KeyStore;
 import java.security.cert.X509Certificate;
@@ -42,6 +44,10 @@ final class Attest {
     final Set<String> teeClaimed = new HashSet<>();
     private byte[] challenge;
     private final List<String> chain = new ArrayList<>();
+    boolean chainExpired;
+    boolean chainNotYetValid;
+    boolean aospSoftwareRoot;
+    int chainLength;
 
     // attestation-id tags (KeyMint/Keymaster AuthorizationList context tags)
     private static final String[] PROP_TAGS = {
@@ -127,16 +133,37 @@ final class Attest {
             KeyStore ks = KeyStore.getInstance("AndroidKeyStore");
             ks.load(null);
             java.security.cert.Certificate[] certs = ks.getCertificateChain(alias);
+            if (certs == null || certs.length == 0) {
+                throw new IllegalStateException("empty attestation chain");
+            }
             a.securityLevel = -1;
             a.verifiedBoot = -1;
+            long nowMs = System.currentTimeMillis();
+            boolean extParsed = false;
             for (java.security.cert.Certificate c : certs) {
+                if (!(c instanceof X509Certificate)) {
+                    continue;
+                }
                 X509Certificate x = (X509Certificate) c;
                 a.chain.add(x.getSubjectX500Principal().getName());
-                byte[] ext = x.getExtensionValue(OID);
-                if (ext == null) continue;
-                parse(ext, a);
-                break;
+                if (x.getNotAfter() != null && nowMs > x.getNotAfter().getTime()) {
+                    a.chainExpired = true;
+                }
+                if (x.getNotBefore() != null && nowMs < x.getNotBefore().getTime()) {
+                    a.chainNotYetValid = true;
+                }
+                if (KeyboxInspector.isAospSoftwareCert(x)) {
+                    a.aospSoftwareRoot = true;
+                }
+                if (!extParsed) {
+                    byte[] ext = x.getExtensionValue(OID);
+                    if (ext != null) {
+                        parse(ext, a);
+                        extParsed = true;
+                    }
+                }
             }
+            a.chainLength = a.chain.size();
             if (a.chain.isEmpty()) throw new IllegalStateException("empty attestation chain");
             ks.deleteEntry(alias);
         } catch (Exception e) {
@@ -159,24 +186,68 @@ final class Attest {
     // ---------- minimal DER ----------
 
     private static final class Der {
-        final byte[] b; int p;
-        Der(byte[] b) { this.b = b; }
+        final byte[] b;
+        int p;
+
+        Der(byte[] b) {
+            this.b = b == null ? new byte[0] : b;
+        }
+
         Tlv tlv() {
+            if (p >= b.length) {
+                throw new IllegalArgumentException("DER truncated at tag");
+            }
             int tagByte = b[p++] & 0xff;
             int tagClass = tagByte & 0xC0;
             boolean constructed = (tagByte & 0x20) != 0;
             int num = tagByte & 0x1F;
-            if (num == 0x1F) { num = 0; int nb; do { nb = b[p++] & 0xff; num = (num << 7) | (nb & 0x7f); } while ((nb & 0x80) != 0); }
+            if (num == 0x1F) {
+                num = 0;
+                int nb;
+                int octets = 0;
+                do {
+                    if (p >= b.length) {
+                        throw new IllegalArgumentException("DER truncated in high-tag-number");
+                    }
+                    if (++octets > 5) {
+                        throw new IllegalArgumentException("DER tag number overflow");
+                    }
+                    nb = b[p++] & 0xff;
+                    num = (num << 7) | (nb & 0x7f);
+                } while ((nb & 0x80) != 0);
+            }
+            if (p >= b.length) {
+                throw new IllegalArgumentException("DER truncated at length");
+            }
             int len = b[p++] & 0xff;
-            if (len == 0x80) throw new IllegalArgumentException("indefinite length");
-            if ((len & 0x80) != 0) { int n = len & 0x7f; len = 0; for (int i = 0; i < n; i++) len = (len << 8) | (b[p++] & 0xff); }
+            if (len == 0x80) {
+                throw new IllegalArgumentException("indefinite length");
+            }
+            if ((len & 0x80) != 0) {
+                int n = len & 0x7f;
+                if (n == 0 || n > 4 || n > b.length - p) {
+                    throw new IllegalArgumentException("DER invalid length octets: " + n);
+                }
+                len = 0;
+                for (int i = 0; i < n; i++) {
+                    len = (len << 8) | (b[p++] & 0xff);
+                }
+            }
+            if (len < 0 || len > b.length - p) {
+                throw new IllegalArgumentException("DER value out of bounds: " + len);
+            }
             Tlv t = new Tlv();
-            t.tagClass = tagClass; t.constructed = constructed; t.tag = num;
+            t.tagClass = tagClass;
+            t.constructed = constructed;
+            t.tag = num;
             t.value = Arrays.copyOfRange(b, p, p + len);
             p += len;
             return t;
         }
-        boolean more() { return p < b.length; }
+
+        boolean more() {
+            return p < b.length;
+        }
     }
 
     private static final class Tlv {

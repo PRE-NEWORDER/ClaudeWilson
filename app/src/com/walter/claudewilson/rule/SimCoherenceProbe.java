@@ -7,6 +7,7 @@ import com.walter.claudewilson.model.Reason;
 import com.walter.claudewilson.model.SimValues;
 import com.walter.claudewilson.model.Snapshot;
 import com.walter.claudewilson.model.Status;
+import com.walter.claudewilson.model.TzCatalog;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -72,6 +73,22 @@ public final class SimCoherenceProbe implements Probe {
                 && !matches(expectedCarrier, sim.carrierName().value())) {
             odd.add("carrier=" + sim.carrierName().value() + " does not match operator="
                     + operator);
+        }
+        if (expectedIso != null) {
+            if (sim.networkCountryIso().isReadable() && !sim.networkCountryIso().isEmpty()
+                    && !expectedIso.equalsIgnoreCase(sim.networkCountryIso().value())) {
+                odd.add("networkCountryIso=" + sim.networkCountryIso().value()
+                        + " does not match " + expectedIso);
+            }
+            if (!sim.localeCountry().isEmpty()
+                    && !expectedIso.equalsIgnoreCase(sim.localeCountry())) {
+                odd.add("localeCountry=" + sim.localeCountry()
+                        + " does not match " + expectedIso);
+            }
+            if (!TzCatalog.isOffsetPlausibleForIso(expectedIso, sim.tzOffsetHours())) {
+                odd.add("tzOffsetHours=" + sim.tzOffsetHours()
+                        + " implausible for " + expectedIso);
+            }
         }
         Finding finding;
         if (odd.isEmpty()) {
