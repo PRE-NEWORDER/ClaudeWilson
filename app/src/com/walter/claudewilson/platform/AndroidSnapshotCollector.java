@@ -73,6 +73,8 @@ public final class AndroidSnapshotCollector {
     private static final long ATTEST_COOLDOWN_MS = 15_000L;
 
     private static final String[] OPTIONAL_ROOT_PROP_KEYS = {
+            "sys.kernel.dmesg_restrict",
+            "sys.kernel.kptr_restrict",
             "tricky.keybox_xml",
             "tricky.keybox_has_bom",
             "tricky.target_txt",
@@ -262,15 +264,31 @@ public final class AndroidSnapshotCollector {
     }
 
     private static void collectKernelExposureProps(Map<String, Text> props) {
-        Text dmesg = readFirstLine("/proc/sys/kernel/dmesg_restrict");
+        Text dmesg = readFirstLineIfReadable("/proc/sys/kernel/dmesg_restrict");
         if (dmesg.isReadable() && !dmesg.isEmpty()) {
             props.put("sys.kernel.dmesg_restrict", dmesg);
         }
-        Text kptr = readFirstLine("/proc/sys/kernel/kptr_restrict");
+        Text kptr = readFirstLineIfReadable("/proc/sys/kernel/kptr_restrict");
         if (kptr.isReadable() && !kptr.isEmpty()) {
             props.put("sys.kernel.kptr_restrict", kptr);
         }
         props.put("sys.kernel.config_gz_readable", probeConfigGzReadable());
+    }
+
+    private static Text readFirstLineIfReadable(String path) {
+        BufferedReader reader = null;
+        try {
+            File f = new File(path);
+            if (!f.exists() || !f.canRead()) {
+                return Text.unreadable();
+            }
+            reader = new BufferedReader(new FileReader(f));
+            return Text.of(reader.readLine());
+        } catch (Throwable ignored) {
+            return Text.unreadable();
+        } finally {
+            close(reader);
+        }
     }
 
     private static Text probeConfigGzReadable() {
@@ -338,7 +356,11 @@ public final class AndroidSnapshotCollector {
                 return;
             }
             String safeTarget = ShellQuote.packageName(targetPackage) ? targetPackage : "";
-            String script = "echo '@@CW_TS_BOM@@'; "
+            String script = "echo '@@CW_KEXP@@'; "
+                    + "cat /proc/sys/kernel/dmesg_restrict 2>/dev/null || echo ''; "
+                    + "echo '@@CW_KPTR@@'; "
+                    + "cat /proc/sys/kernel/kptr_restrict 2>/dev/null || echo ''; "
+                    + "echo '@@CW_TS_BOM@@'; "
                     + "if [ -f /data/adb/tricky_store/keybox.xml ]; then "
                     + "  H=$(dd if=/data/adb/tricky_store/keybox.xml bs=1 count=3 2>/dev/null | od -An -tx1 | tr -d ' \\r\\n'); "
                     + "  [ \"$H\" = \"efbbbf\" ] && echo 1 || echo 0; "
@@ -373,6 +395,8 @@ public final class AndroidSnapshotCollector {
             if (out == null || !out.contains("@@CW_TS_BOM@@")) {
                 return;
             }
+            String kexpSec = sectionBetween(out, "@@CW_KEXP@@", "@@CW_KPTR@@").trim();
+            String kptrSec = sectionBetween(out, "@@CW_KPTR@@", "@@CW_TS_BOM@@").trim();
             String bomSec = sectionBetween(out, "@@CW_TS_BOM@@", "@@CW_TS_XML@@").trim();
             String xmlSec = sectionBetween(out, "@@CW_TS_XML@@", "@@CW_TS_TARGET@@").trim();
             String tgtSec = sectionBetween(out, "@@CW_TS_TARGET@@", "@@CW_TS_PATCH@@").trim();
@@ -383,6 +407,12 @@ public final class AndroidSnapshotCollector {
             String tmapsSec = sectionBetween(out, "@@CW_TMAPS@@", "@@CW_TMNT@@").trim();
             String tmntSec = sectionBetween(out, "@@CW_TMNT@@", "@@CW_END@@").trim();
 
+            if (!kexpSec.isEmpty()) {
+                builder.prop("sys.kernel.dmesg_restrict", Text.of(kexpSec));
+            }
+            if (!kptrSec.isEmpty()) {
+                builder.prop("sys.kernel.kptr_restrict", Text.of(kptrSec));
+            }
             builder.prop("tricky.keybox_has_bom", Text.of(bomSec));
             builder.prop("tricky.keybox_xml", Text.of(xmlSec));
             builder.prop("tricky.target_txt", Text.of(tgtSec));
