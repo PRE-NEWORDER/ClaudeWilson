@@ -1,5 +1,6 @@
 package com.walter.claudewilson.model;
 
+import java.util.Collection;
 import java.util.Locale;
 
 /**
@@ -14,10 +15,50 @@ import java.util.Locale;
  * </ul>
  */
 public final class NetworkRules {
+    public enum UdpVerdict { UNKNOWN, SAME_IP, SAME_COUNTRY, CROSS_COUNTRY }
+
+    /** A DNS TXT fallback may identify a recursive resolver, even when its IP matches. */
+    public static UdpVerdict classifyUdp(String via, String ip, String cc, String egIp, String egCc) {
+        if (!"stun".equals(via) || !isValidIpLiteral(ip) || !isValidIpLiteral(egIp)) {
+            return UdpVerdict.UNKNOWN;
+        }
+        if (ip.equals(egIp)) {
+            return UdpVerdict.SAME_IP;
+        }
+        if (cc == null || cc.isEmpty() || egCc == null || egCc.isEmpty()) {
+            return UdpVerdict.UNKNOWN;
+        }
+        return cc.equalsIgnoreCase(egCc) ? UdpVerdict.SAME_COUNTRY : UdpVerdict.CROSS_COUNTRY;
+    }
+
     public static final int V6_CLEAN_NONE = 1;
     public static final int V6_TUNNEL_ALIGNED = 2;
     public static final int V6_LEAK_LOCAL = 3;
     public static final int V6_LEAK_CROSS_COUNTRY = 4;
+
+    // RIS universal route verdicts (tool-agnostic: never conflates region mismatch with bypass)
+    public static final int ROUTE_IN_VPN = 1;
+    public static final int ROUTE_VPN_ON = 2;
+    public static final int ROUTE_TPROXY = 3;
+    public static final int ROUTE_KERNEL_TUN = 4;
+    public static final int ROUTE_EXTERNAL_LINK = 5;
+    public static final int ROUTE_BYPASS_VPN = 6;
+    public static final int ROUTE_BYPASS_TPROXY = 7;
+    public static final int ROUTE_RESTRICTED_DIRECT = 8;
+
+    // RSI universal footer alerts (never conflates region mismatch with target bypass)
+    public static final int FOOTER_NONE = 0;
+    public static final int FOOTER_TARGET_BYPASSED = 1;
+    public static final int FOOTER_RESTRICTED_EGRESS = 2;
+    public static final int FOOTER_PRIVATE_DNS_BYPASS = 3;
+    public static final int FOOTER_ALWAYS_ON_OFF = 4;
+    public static final int DNS_UNREAD = 0;
+    public static final int DNS_PRIVATE_BYPASS = 1;
+    public static final int DNS_FAKE_IP = 2;
+    public static final int DNS_TPROXY = 3;
+    public static final int DNS_TUNNEL = 4;
+    public static final int DNS_EXTERNAL_OK = 5;
+    public static final int DNS_RESTRICTED_DIRECT = 6;
 
     private static final String[] DC_ASN = {
             "amazon", "aws", "google", "microsoft", "azure", "digitalocean",
@@ -363,6 +404,238 @@ public final class NetworkRules {
             }
         }
         return new java.util.ArrayList<String>(found);
+    }
+
+    /**
+     * True when a Java system property key exposes HTTP, HTTPS, FTP, or SOCKS proxy settings
+     * (including standard dotless {@code socksProxyHost}/{@code socksProxyPort}/{@code socksProxyVersion}
+     * and legacy {@code proxyHost}/{@code proxyPort}).
+     */
+    public static boolean isProxySystemProperty(String key) {
+        if (key == null || key.isEmpty()) {
+            return false;
+        }
+        String k = key.trim().toLowerCase(Locale.ROOT);
+        return k.startsWith("http.proxy")
+                || k.startsWith("https.proxy")
+                || k.startsWith("socks.proxy")
+                || k.startsWith("ftp.proxy")
+                || k.startsWith("socksproxy")
+                || "socksnonproxyhosts".equals(k)
+                || "proxyhost".equals(k)
+                || "proxyport".equals(k)
+                || "proxyset".equals(k)
+                || "http.nonproxyhosts".equals(k)
+                || "https.nonproxyhosts".equals(k)
+                || "ftp.nonproxyhosts".equals(k);
+    }
+
+    /** True when an Android Settings.Global/Secure/System key exposes system HTTP/SOCKS proxy state. */
+    public static boolean isProxySettingKey(String key) {
+        if (key == null || key.isEmpty()) {
+            return false;
+        }
+        String k = key.trim().toLowerCase(Locale.ROOT);
+        return "http_proxy".equals(k)
+                || "socks_proxy".equals(k)
+                || k.startsWith("global_http_proxy_")
+                || "recommended_global_http_proxy_pac".equals(k);
+    }
+
+    private static final String[] NEUTRAL_PROBE_HOSTS = {
+            "ip.net.coffee", "ipinfo.io", "cloudflare.com", "ip-api.com",
+            "ipify.org", "icanhazip.com", "ident.me"
+    };
+
+    /** Enforces strict HTTPS-only and host-allowlist invariants for shell network probes. */
+    public static void validateHttpsProbeTarget(String protocol, String host,
+                                                Collection<String> extraDomains) {
+        if (!"https".equalsIgnoreCase(protocol)) {
+            throw new SecurityException("plaintext HTTP forbidden: " + protocol);
+        }
+        if (!isAllowedProbeHost(host, extraDomains)) {
+            throw new SecurityException("host not whitelisted: " + host);
+        }
+    }
+
+    /** True when host matches a neutral whoami endpoint or an explicitly registered target domain. */
+    public static boolean isAllowedProbeHost(String host, Collection<String> extraDomains) {
+        if (host == null) {
+            return false;
+        }
+        String h = host.trim().toLowerCase(Locale.ROOT);
+        if (h.isEmpty() || !h.matches("[a-z0-9-]+(\\.[a-z0-9-]+)+")) {
+            return false;
+        }
+        for (String allowed : NEUTRAL_PROBE_HOSTS) {
+            if (h.equals(allowed) || h.endsWith("." + allowed)) {
+                return true;
+            }
+        }
+        if (extraDomains != null) {
+            for (String raw : extraDomains) {
+                if (raw == null) continue;
+                String d = raw.trim().toLowerCase(Locale.ROOT);
+                if (!d.isEmpty() && (h.equals(d) || h.endsWith("." + d))) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /** Builds the Cloudflare edge trace URL for a validated domain, or empty string if invalid. */
+    public static String egressTraceUrl(String host) {
+        if (host == null) {
+            return "";
+        }
+        String h = host.trim().toLowerCase(Locale.ROOT);
+        if (!h.matches("[a-z0-9-]+(\\.[a-z0-9-]+)+")) {
+            return "";
+        }
+        return "https://" + h + "/cdn-cgi/trace";
+    }
+
+    /** Strict IPv4/IPv6 literal check before interpolating an IP into a geoip lookup URL path. */
+    public static boolean isValidIpLiteral(String ip) {
+        if (ip == null) {
+            return false;
+        }
+        String s = ip.trim();
+        if (s.isEmpty() || s.length() > 45) {
+            return false;
+        }
+        if (s.matches("\\d{1,3}(\\.\\d{1,3}){3}")) {
+            return true;
+        }
+        return s.contains(":") && s.matches("[0-9a-fA-F:]+");
+    }
+
+    /** Returns ipinfo lookup URL scoped to {@code ip} when present so split-route IPs stay isolated. */
+    public static String ipinfoLookupUrl(String ip) {
+        return isValidIpLiteral(ip)
+                ? "https://ipinfo.io/" + ip.trim() + "/json"
+                : "https://ipinfo.io/json";
+    }
+
+    /** Returns ip-api lookup URL scoped to {@code ip} when present so split-route IPs stay isolated. */
+    public static String ipApiLookupUrl(String ip) {
+        String fields = "?fields=status,query,countryCode,city,timezone,as,isp,org,proxy,hosting";
+        return isValidIpLiteral(ip)
+                ? "http://ip-api.com/json/" + ip.trim() + fields
+                : "http://ip-api.com/json/" + fields;
+    }
+
+    /**
+     * RIS universal route classifier. Separates channel integrity from egress-region mismatch so
+     * soft-router, overseas eSIM, kernel TUN, and region-switch transitions are never mislabeled
+     * as "target bypassed tunnel".
+     */
+    public static int classifyRoute(boolean hasVpn, int targetUid, String uidRanges,
+                                    boolean hasTproxy, int uidBypass,
+                                    boolean hasKernelTun, boolean egRestricted) {
+        if (hasVpn) {
+            if (targetUid > 0 && uidRanges != null && !uidRanges.trim().isEmpty()) {
+                return uidInRanges(targetUid, uidRanges) ? ROUTE_IN_VPN : ROUTE_BYPASS_VPN;
+            }
+            return ROUTE_VPN_ON;
+        }
+        if (hasTproxy) {
+            return uidBypass > 0 ? ROUTE_BYPASS_TPROXY : ROUTE_TPROXY;
+        }
+        if (hasKernelTun) {
+            return ROUTE_KERNEL_TUN;
+        }
+        return egRestricted ? ROUTE_RESTRICTED_DIRECT : ROUTE_EXTERNAL_LINK;
+    }
+
+    /** True ONLY when positive evidence shows the target UID is excluded from an active local tunnel. */
+    public static boolean isRouteBypassed(int routeClass) {
+        return routeClass == ROUTE_BYPASS_VPN || routeClass == ROUTE_BYPASS_TPROXY;
+    }
+
+    /** Maps a RIS route classification to tri-state UI severity: 1=clean, -1=neutral, 0=fault. */
+    public static int routeStateOf(int routeClass) {
+        switch (routeClass) {
+            case ROUTE_IN_VPN:
+            case ROUTE_VPN_ON:
+            case ROUTE_TPROXY:
+            case ROUTE_KERNEL_TUN:
+                return 1;
+            case ROUTE_BYPASS_VPN:
+            case ROUTE_BYPASS_TPROXY:
+            case ROUTE_RESTRICTED_DIRECT:
+                return 0;
+            default:
+                return -1;
+        }
+    }
+
+    /**
+     * RIS universal DNS classifier. Recognizes Fake-IP, TProxy DNS-53, and active local tunnels
+     * (VpnService or kernel TUN), while treating non-restricted external links (eSIM/soft-router)
+     * as neutral instead of a false direct-leak error.
+     */
+    public static int classifyDns(boolean privateDnsBypass, int sampleTotal, int fakeIpCount,
+                                  boolean tproxyDns, boolean hasLocalTunnel, boolean egRestricted) {
+        if (privateDnsBypass) {
+            return DNS_PRIVATE_BYPASS;
+        }
+        if (sampleTotal <= 0) {
+            return DNS_UNREAD;
+        }
+        if (fakeIpCount == sampleTotal) {
+            return DNS_FAKE_IP;
+        }
+        if (tproxyDns) {
+            return DNS_TPROXY;
+        }
+        if (hasLocalTunnel && !egRestricted) {
+            return DNS_TUNNEL;
+        }
+        return egRestricted ? DNS_RESTRICTED_DIRECT : DNS_EXTERNAL_OK;
+    }
+
+    /** Maps a RIS DNS classification to tri-state UI severity: 1=clean, -1=neutral, 0=fault. */
+    public static int dnsStateOf(int dnsClass) {
+        switch (dnsClass) {
+            case DNS_FAKE_IP:
+            case DNS_TPROXY:
+            case DNS_TUNNEL:
+                return 1;
+            case DNS_PRIVATE_BYPASS:
+            case DNS_RESTRICTED_DIRECT:
+                return 0;
+            default:
+                return -1;
+        }
+    }
+
+    /**
+     * RSI universal footer alert classifier:
+     * <ol>
+     *   <li>{@link #FOOTER_TARGET_BYPASSED} ONLY when positive evidence shows UID exclusion;</li>
+     *   <li>{@link #FOOTER_RESTRICTED_EGRESS} when target egress is in a restricted region;</li>
+     *   <li>{@link #FOOTER_PRIVATE_DNS_BYPASS} when custom DoT bypasses tunnel DNS;</li>
+     *   <li>{@link #FOOTER_ALWAYS_ON_OFF} ONLY when an Android VpnService is active without lock.</li>
+     * </ol>
+     */
+    public static int classifyFooter(int routeClass, boolean egRestricted,
+                                     boolean privateDnsBypass,
+                                     boolean hasAndroidVpn, boolean alwaysOnEnabled) {
+        if (isRouteBypassed(routeClass)) {
+            return FOOTER_TARGET_BYPASSED;
+        }
+        if (egRestricted) {
+            return FOOTER_RESTRICTED_EGRESS;
+        }
+        if (privateDnsBypass) {
+            return FOOTER_PRIVATE_DNS_BYPASS;
+        }
+        if (hasAndroidVpn && !alwaysOnEnabled) {
+            return FOOTER_ALWAYS_ON_OFF;
+        }
+        return FOOTER_NONE;
     }
 
     private static String cleanIfaceToken(String raw) {

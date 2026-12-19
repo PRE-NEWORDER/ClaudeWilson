@@ -328,7 +328,7 @@ No. This is an Android tool.
 
 ## Privacy and boundaries
 
-- The app has **no `INTERNET` permission**. Only when you tap `scan` does the shell side contact ipinfo / ip-api / ipify / Google STUN and similar endpoints.
+- The app has **no `INTERNET` permission**. Only when you tap `Scan` or enable IP Guard does the shell side contact the target domain's `/cdn-cgi/trace` (e.g. `claude.ai` / `chatgpt.com`) along with `ip.net.coffee` / `ipinfo` / `ip-api` / Google STUN.
 - Results stay on the device: app-private files and `/data/local/tmp/claudewilson/`. No accounts, device identifiers or persona data are uploaded.
 - Target diagnostics do not read tokens, cookie values, accounts or file contents; sensitive items are masked in UI/logs.
 - Location simulation only constructs a fake fix inside the target process; it **never reads the device's real location**. Turning it off lets the target read the system location again.

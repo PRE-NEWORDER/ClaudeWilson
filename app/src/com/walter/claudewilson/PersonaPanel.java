@@ -447,8 +447,9 @@ final class PersonaPanel extends UiSection {
         // No persona value is minted up front: an unset AID means "this device's own id", and
         // only an explicit save in the AID dialog turns it into an override.
         String aidOverride = persona.aid(user);
-        String[] customDevice = hasPersona ? persona.customDevice(user) : null;
-        int devIdx = hasPersona ? persona.device(user) % deviceCount() : 0;
+        boolean hasDevOvr = hasPersona && persona.hasDeviceOverride(user);
+        String[] customDevice = hasDevOvr ? persona.customDevice(user) : null;
+        int devIdx = hasDevOvr ? Math.floorMod(persona.device(user), deviceCount()) : 0;
         String[] baseDevice = hasPersona
                 ? (customDevice != null ? customDevice : deviceAt(devIdx)) : null;
         final int saltVer = hasPersona ? persona.saltVersion(user) : PersonaSalt.SALT_V1;
@@ -748,6 +749,7 @@ final class PersonaPanel extends UiSection {
                 + ",\"simCountryIso\":" + q(effSimIso)
                 + ",\"simOperatorName\":" + q(effSimCar)
                 + ",\"keepRealSim\":" + preserveRealSim
+                + ",\"deviceSpoofed\":" + devTarget
                 + ",\"netOperator\":" + q(effSimOp)
                 + ",\"netOperatorName\":" + q(effSimCar)
                 + ",\"netCountryIso\":" + q(effSimIso)
@@ -1674,6 +1676,10 @@ final class PersonaPanel extends UiSection {
                 : !ipv6SpoofOn
                         ? " · " + Lang.t("公网 v6 关", "Net v6 Off", "公網v6切")
                         : (!v6Expected.isEmpty() && !v6Expected.equals(dash) ? " · v6" : "");
+        String[] hostRow = selfDevice();
+        boolean recommendDeviceSpoof = PersonaSynth.shouldRecommendDeviceSpoof(
+                hasPersona && PersonaSynth.isOverseasPersona(r != null ? r.iso : "", loc),
+                devTarget, hostRow[1], hostRow[2], hostRow[3], hostRow[8]);
         String devVal;
         int devCol;
         if (busy) {
@@ -1686,6 +1692,9 @@ final class PersonaPanel extends UiSection {
             devCol = FG;
         } else if (devDrift) {
             devVal = Lang.t("偏差 · ", "Drift · ") + (devTarget ? dv[3] : liveModel);
+            devCol = AMBER;
+        } else if (recommendDeviceSpoof) {
+            devVal = liveModel + " · " + Lang.t("建议改机型", "Spoof advised", "機種変更推奨");
             devCol = AMBER;
         } else {
             devVal = (devTarget ? dv[3] : liveModel) + v6Badge;
@@ -2245,6 +2254,23 @@ final class PersonaPanel extends UiSection {
     /** Publishes the payload with IPv6 rotation, then invokes {@code after} on the UI thread. */
     void publishRotated(Runnable after) {
         publishPersona(true, after);
+    }
+
+    /**
+     * Rotates the active space's ANDROID_ID (and thus derived AdvertisingId &amp; AppSetId)
+     * after a destructive target data clean / identity reset, republishing the active payload.
+     */
+    void rotateIdentityForAccountSwitch(Runnable after) {
+        String user = currentUser.get();
+        if (user == null || !com.walter.claudewilson.model.ShellQuote.numeric(user)) {
+            user = "0";
+        }
+        persona.rotateAndroidId(user);
+        if (RegionSelection.regionIdx >= 0 && Targets.current().hooksEnabled()) {
+            publishPersona(false, after);
+        } else if (after != null) {
+            after.run();
+        }
     }
 
     /**
@@ -3001,6 +3027,29 @@ final class PersonaPanel extends UiSection {
 
     String nativeRestrictedEnv() {
         return nativeRestrictedEnv;
+    }
+
+    boolean domesticHostUnspoofed() {
+        String user = currentUser == null ? "0" : currentUser.get();
+        boolean hasPersona = regionIdx >= 0 && regionIdx < Regions.ALL.size();
+        if (!hasPersona) {
+            return false;
+        }
+        Regions.R r = Regions.ALL.get(regionIdx);
+        boolean overseas = PersonaSynth.isOverseasPersona(r.iso, "");
+        boolean override = persona != null && persona.hasDeviceOverride(user);
+        String[] host = selfDevice();
+        return PersonaSynth.shouldRecommendDeviceSpoof(
+                overseas, override, host[1], host[2], host[3], host[8]);
+    }
+
+    String hostModelLabel() {
+        String[] host = selfDevice();
+        return host[3] != null ? host[3] : "";
+    }
+
+    void openDeviceSheet() {
+        openDeviceCscSheet();
     }
 
     /** True only when the target process itself reported this payload as live. */

@@ -30,6 +30,15 @@ import de.robv.android.xposed.XposedHelpers;
 final class RootArtifactHooks {
     private static volatile HookConfig visConfig;
     private static volatile String visTargetPkg = "";
+    private static final ThreadLocal<Boolean> INTERNAL_BYPASS = new ThreadLocal<Boolean>();
+
+    static void enterInternal() {
+        INTERNAL_BYPASS.set(Boolean.TRUE);
+    }
+
+    static void exitInternal() {
+        INTERNAL_BYPASS.remove();
+    }
 
     private RootArtifactHooks() {
     }
@@ -66,6 +75,9 @@ final class RootArtifactHooks {
      * {@code /data/app/.../<pkg>-...}).
      */
     static boolean hidden(String path) {
+        if (Boolean.TRUE.equals(INTERNAL_BYPASS.get())) {
+            return false;
+        }
         if (RootArtifactPolicy.hidden(path)) {
             return true;
         }

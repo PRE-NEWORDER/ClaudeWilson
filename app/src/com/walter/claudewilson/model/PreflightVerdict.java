@@ -35,6 +35,7 @@ public final class PreflightVerdict {
         NETWORK_LEAK,
         DATACENTER_IP,
         STORE_MISMATCH,
+        DOMESTIC_HOST_DEVICE,
         EGRESS_UNPROBED
     }
 
@@ -44,7 +45,8 @@ public final class PreflightVerdict {
         ALIGN_PERSONA,
         PICK_REGION,
         ALIGN_EGRESS,
-        PROBE_NETWORK
+        PROBE_NETWORK,
+        SPOOF_DEVICE
     }
 
     public static final class Issue {
@@ -74,6 +76,8 @@ public final class PreflightVerdict {
         public final boolean bodyguardBlocksNoPersona;
         public final String nativeSimIso;
         public final String nativeRestrictedEnv;
+        public final boolean domesticHostUnspoofed;
+        public final String hostModel;
 
         public Input(boolean hasPersona, String regionIso, int personaMismatches,
                      boolean restrictedNativeSim, boolean targetRunning,
@@ -82,7 +86,7 @@ public final class PreflightVerdict {
                      boolean networkLeak, String playCountry) {
             this(hasPersona, regionIso, personaMismatches, restrictedNativeSim, targetRunning,
                     egressProbed, egressIso, egressRestricted, egressDatacenter, networkLeak,
-                    playCountry, false, "", "");
+                    playCountry, false, "", "", false, "");
         }
 
         public Input(boolean hasPersona, String regionIso, int personaMismatches,
@@ -92,6 +96,20 @@ public final class PreflightVerdict {
                      boolean networkLeak, String playCountry,
                      boolean bodyguardBlocksNoPersona,
                      String nativeSimIso, String nativeRestrictedEnv) {
+            this(hasPersona, regionIso, personaMismatches, restrictedNativeSim, targetRunning,
+                    egressProbed, egressIso, egressRestricted, egressDatacenter, networkLeak,
+                    playCountry, bodyguardBlocksNoPersona, nativeSimIso, nativeRestrictedEnv,
+                    false, "");
+        }
+
+        public Input(boolean hasPersona, String regionIso, int personaMismatches,
+                     boolean restrictedNativeSim, boolean targetRunning,
+                     boolean egressProbed, String egressIso,
+                     boolean egressRestricted, boolean egressDatacenter,
+                     boolean networkLeak, String playCountry,
+                     boolean bodyguardBlocksNoPersona,
+                     String nativeSimIso, String nativeRestrictedEnv,
+                     boolean domesticHostUnspoofed, String hostModel) {
             this.hasPersona = hasPersona;
             this.regionIso = regionIso == null ? "" : regionIso.trim().toUpperCase(Locale.ROOT);
             this.personaMismatches = Math.max(0, personaMismatches);
@@ -106,6 +124,8 @@ public final class PreflightVerdict {
             this.bodyguardBlocksNoPersona = bodyguardBlocksNoPersona;
             this.nativeSimIso = nativeSimIso == null ? "" : nativeSimIso.trim().toUpperCase(Locale.ROOT);
             this.nativeRestrictedEnv = nativeRestrictedEnv == null ? "" : nativeRestrictedEnv.trim();
+            this.domesticHostUnspoofed = domesticHostUnspoofed;
+            this.hostModel = hostModel == null ? "" : hostModel.trim();
         }
     }
 
@@ -183,6 +203,10 @@ public final class PreflightVerdict {
                     in.playCountry + "->" + in.regionIso));
         }
 
+        if (in.hasPersona && in.domesticHostUnspoofed) {
+            warnings.add(new Issue(Severity.WARNING, Code.DOMESTIC_HOST_DEVICE, in.hostModel));
+        }
+
         List<Issue> all = new ArrayList<Issue>(blockers.size() + warnings.size());
         all.addAll(blockers);
         all.addAll(warnings);
@@ -217,6 +241,9 @@ public final class PreflightVerdict {
         }
         for (Issue i : warnings) {
             if (i.code == Code.EGRESS_UNPROBED) return PrimaryAction.PROBE_NETWORK;
+        }
+        for (Issue i : warnings) {
+            if (i.code == Code.DOMESTIC_HOST_DEVICE) return PrimaryAction.SPOOF_DEVICE;
         }
         return PrimaryAction.NONE;
     }

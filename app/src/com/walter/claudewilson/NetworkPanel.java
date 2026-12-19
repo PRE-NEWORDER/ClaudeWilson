@@ -36,6 +36,9 @@ final class NetworkPanel extends UiSection {
     private LinearLayout cardHost;
 
     private static volatile NetworkAssessment.Result lastResult;
+    private static volatile String lastRaw;
+    private static volatile String lastEvalRegion = "";
+    private static volatile String lastEvalTargetId = "";
     private static volatile long lastProbeAt;
     private static volatile boolean netBusy;
     private static volatile String expandedGuard;
@@ -92,6 +95,18 @@ final class NetworkPanel extends UiSection {
         }
         cardHost.removeAllViews();
         readVpnNow();
+        String curExp = expectedRegion.get();
+        String curExpNorm = curExp == null ? "" : curExp;
+        com.walter.claudewilson.model.TargetSpec curTarget = Targets.current();
+        if (lastRaw != null && curTarget != null
+                && curTarget.id().equals(lastEvalTargetId)
+                && !curExpNorm.equalsIgnoreCase(lastEvalRegion)) {
+            lastResult = NetworkAssessment.evaluate(
+                    lastRaw, getSharedPreferences("apply", 0), curExpNorm,
+                    curTarget.displayName(), TablesLoader.load(getApplicationContext()),
+                    curTarget.id());
+            lastEvalRegion = curExpNorm;
+        }
         final NetworkAssessment.Result r = lastResult;
         if (vpnNowLabel.isEmpty() && r != null && r.vpn != null && !r.vpn.isEmpty()) {
             vpnNowPkg = r.vpn;
@@ -166,15 +181,19 @@ final class NetworkPanel extends UiSection {
         cardHost.addView(heroTop);
 
         // ASN Org + City + Timezone + Expected Country Diff Sub-row
-        if (scanned && (!r.egOrg.isEmpty() || !r.egCity.isEmpty() || !r.egTz.isEmpty()
-                || (hasExp && !r.egCc.equalsIgnoreCase(expRegion)))) {
+        if (scanned && (!r.egVia.isEmpty() || !r.egOrg.isEmpty() || !r.egCity.isEmpty()
+                || !r.egTz.isEmpty() || (hasExp && !r.egCc.equalsIgnoreCase(expRegion)))) {
             LinearLayout sub = new LinearLayout(this);
             sub.setOrientation(LinearLayout.HORIZONTAL);
             sub.setGravity(Gravity.CENTER_VERTICAL);
             sub.setPadding(0, dp(this, 4), 0, 0);
 
             StringBuilder meta = new StringBuilder();
-            if (!r.egOrg.isEmpty()) meta.append(r.egOrg);
+            if (!r.egVia.isEmpty()) meta.append(r.egVia);
+            if (!r.egOrg.isEmpty()) {
+                if (meta.length() > 0) meta.append(" · ");
+                meta.append(r.egOrg);
+            }
             if (!r.egCity.isEmpty()) {
                 if (meta.length() > 0) meta.append(" · ");
                 meta.append(r.egCity);
@@ -364,18 +383,25 @@ final class NetworkPanel extends UiSection {
         String footText = "";
         int footColor = MUTE;
         if (r != null) {
-            if (r.routeState == 0) {
-                footText = Lang.t("目标绕过隧道", "Target bypassed", "対象が迂回中");
-                footColor = RED;
-            } else if (r.privateDnsBypass) {
-                footText = Lang.t("私有 DNS 绕过", "Private DNS bypass", "DoT 迂回");
-                footColor = RED;
-            } else if (!tproxy) {
-                boolean aoOn = r.alwaysOn != null && !r.alwaysOn.isEmpty();
-                if (!aoOn) {
+            switch (r.footerCode) {
+                case com.walter.claudewilson.model.NetworkRules.FOOTER_TARGET_BYPASSED:
+                    footText = Lang.t("目标绕过隧道", "Target bypassed", "対象が迂回中");
+                    footColor = RED;
+                    break;
+                case com.walter.claudewilson.model.NetworkRules.FOOTER_RESTRICTED_EGRESS:
+                    footText = Lang.t("出口落入禁区", "Restricted egress", "制限国出口");
+                    footColor = RED;
+                    break;
+                case com.walter.claudewilson.model.NetworkRules.FOOTER_PRIVATE_DNS_BYPASS:
+                    footText = Lang.t("私有 DNS 绕过", "Private DNS bypass", "DoT 迂回");
+                    footColor = RED;
+                    break;
+                case com.walter.claudewilson.model.NetworkRules.FOOTER_ALWAYS_ON_OFF:
                     footText = Lang.t("常开 VPN 未锁定", "Always-on off", "常時 VPN 未設定");
                     footColor = AMBER;
-                }
+                    break;
+                default:
+                    break;
             }
         }
         TextView footTv = txt(footText, 9.5f, footColor);
@@ -409,24 +435,6 @@ final class NetworkPanel extends UiSection {
             bindPress(offDns);
             offDns.setOnClickListener(v -> disablePrivateDns());
             footer.addView(offDns);
-        }
-
-        // Contextual jump to active VPN client when an issue needs node/per-app adjustment
-        boolean needsProxyAction = r != null && (r.egRestricted || r.egState == 0
-                || r.routeState == 0 || r.v6State == 0 || r.udpState == 0);
-        if (needsProxyAction && vpnNowPkg != null && !vpnNowPkg.isEmpty()) {
-            final String launchPkg = vpnNowPkg;
-            String lbl = vpnNowLabel.isEmpty() ? Lang.t("代理应用", "Proxy") : vpnNowLabel;
-            if (lbl.length() > 10) lbl = lbl.substring(0, 10);
-            TextView openVpn = pillText(Lang.t("打开 ", "Open ") + lbl,
-                    9.5f, SAND, CARD2, 0x557DD3D8);
-            openVpn.setTypeface(Typeface.DEFAULT_BOLD);
-            LinearLayout.LayoutParams olp = new LinearLayout.LayoutParams(-2, -2);
-            olp.leftMargin = dp(this, 6);
-            openVpn.setLayoutParams(olp);
-            bindPress(openVpn);
-            openVpn.setOnClickListener(v -> openProxyApp(launchPkg));
-            footer.addView(openVpn);
         }
 
         TextView vpnBtn = pillText(Lang.t("VPN 设置", "VPN settings", "VPN 設定"),
@@ -503,13 +511,21 @@ final class NetworkPanel extends UiSection {
         new Thread(() -> {
             try {
                 com.walter.claudewilson.model.TargetSpec target = Targets.current();
-                String raw = NetworkActions.probe(getPackageName(), target);
+                String activeUid = Dashboard.activeUserId();
+                String raw = NetworkActions.probe(getPackageName(), target, activeUid);
+                String expNow = expectedRegion.get();
+                com.walter.claudewilson.model.Tables tables =
+                        TablesLoader.load(getApplicationContext());
                 NetworkAssessment.Result result = NetworkAssessment.evaluate(
-                        raw, getSharedPreferences("apply", 0), expectedRegion.get(),
-                        target.displayName(), TablesLoader.load(getApplicationContext()),
-                        target.id());
+                        raw, getSharedPreferences("apply", 0), expNow,
+                        target.displayName(), tables, target.id());
+                lastRaw = raw;
+                lastEvalRegion = expNow == null ? "" : expNow;
+                lastEvalTargetId = target.id();
                 lastResult = result;
                 lastProbeAt = android.os.SystemClock.elapsedRealtime();
+                final boolean bodyguardSynced = new RootActions(getApplicationContext())
+                        .reconcileNetworkProbe(target, activeUid, expNow, result, tables);
                 final String newAsn = lastEgressAsn();
                 final boolean asnChanged = prevAsn == null ? newAsn != null
                         : !prevAsn.equals(newAsn);
@@ -520,6 +536,9 @@ final class NetworkPanel extends UiSection {
                     }
                     screen.refreshPersona();
                     screen.refreshPreflight();
+                    if (bodyguardSynced) {
+                        screen.syncBodyguardOnResume();
+                    }
                     if (asnChanged && screen.personaPanel != null
                             && screen.isIpv6SpoofEnabled()
                             && RegionSelection.regionIdx >= 0
@@ -588,22 +607,6 @@ final class NetworkPanel extends UiSection {
                 }
             });
         }, "net-off-pdns").start();
-    }
-
-    private void openProxyApp(String pkg) {
-        try {
-            Intent launch = getPackageManager().getLaunchIntentForPackage(pkg);
-            if (launch != null) {
-                launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                startActivity(launch);
-                return;
-            }
-        } catch (Throwable ignored) {
-        }
-        try {
-            startActivity(new Intent(Settings.ACTION_VPN_SETTINGS));
-        } catch (Throwable ignored) {
-        }
     }
 
     /** Extracts the ASN number from the last scan's egOrg (e.g. "AS13335 Cloudflare" -> "13335"). */

@@ -58,6 +58,7 @@ final class HookConfig {
     final float sensorProximity;
     final Map<String, String> build;
     final Map<String, String> props;
+    final boolean deviceSpoofed;
     final boolean ipv6Disabled;
     final String ipv6Prefix;
     final String ipv6MobilePrefix;
@@ -145,6 +146,7 @@ final class HookConfig {
                 : (float) sensors.optDouble("proximity", 0.0d);
         build = map(o.optJSONObject("build"));
         props = map(o.optJSONObject("props"));
+        deviceSpoofed = o.optBoolean("deviceSpoofed", false);
         ipv6Disabled = o.optBoolean("ipv6Disabled", false);
         ipv6Prefix = ipv6Disabled ? "" : o.optString("ipv6Prefix", "");
         ipv6MobilePrefix = ipv6Disabled ? "" : o.optString("ipv6MobilePrefix", "");

@@ -146,10 +146,12 @@ public final class DiagnosticClassifier {
             return DIM_INTEGRITY;
         }
         if ("location".equals(ch) || "target.network_view".equals(id)
-                || "target.network_addresses".equals(id) || "target.ipv6_spoof".equals(id)) {
+                || "target.network_addresses".equals(id) || "target.ipv6_spoof".equals(id)
+                || "target.wifi_caps".equals(id)) {
             return DIM_NETLOC;
         }
-        if ("identity".equals(ch) || "system.android_id".equals(id) || "target.aid".equals(id)) {
+        if ("identity".equals(ch) || "system.android_id".equals(id) || "target.aid".equals(id)
+                || "target.widevine".equals(id)) {
             return DIM_IDENTITY;
         }
         if ("account".equals(ch) || "transport".equals(ch)
@@ -195,6 +197,12 @@ public final class DiagnosticClassifier {
             if ((item.id().startsWith("target.su.") && !val.startsWith("0/") && !"clean".equals(val))
                     || ("system.build_tags".equals(item.id()) && !val.contains("release-keys"))) {
                 return ST_RISK;
+            }
+        }
+        if (DIM_INTEGRITY.equals(dim) && "integrity.keystore_module".equals(item.id())) {
+            String val = item.value() == null ? "" : item.value().toLowerCase(Locale.ROOT);
+            if (val.contains("tier2-mismatch-risk")) {
+                return ST_WARN;
             }
         }
         if (DIM_PERMS.equals(dim) && item.id().startsWith("permission.")) {

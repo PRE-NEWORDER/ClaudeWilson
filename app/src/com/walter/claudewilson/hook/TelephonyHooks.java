@@ -30,7 +30,13 @@ final class TelephonyHooks {
                     && !config.netCountryIso.isEmpty()
                     && !config.simCountryIso.equalsIgnoreCase(config.netCountryIso);
             hook(trace, tm, "isNetworkRoaming", roaming);
+            hook(trace, tm, "isDataRoamingEnabled", roaming);
             if (!config.keepRealSim) {
+                if (!config.simOperator.isEmpty()) {
+                    hook(trace, tm, "hasIccCard", Boolean.TRUE);
+                    // TelephonyManager.SIM_STATE_READY = 5 (aligns with spoofed SIM operator).
+                    hook(trace, tm, "getSimState", Integer.valueOf(5));
+                }
                 hook(trace, tm, "getSimCarrierId", config.simCarrierId);
                 hook(trace, tm, "getSimSpecificCarrierId", config.simCarrierId);
                 try {
@@ -45,6 +51,13 @@ final class TelephonyHooks {
                 } catch (Throwable t) {
                     trace.append("carrierName:").append(t).append(';');
                 }
+            }
+            if (HookContext.isModelSpoofed(config)) {
+                // Hide hardware IMEI TAC (first 8 digits) and align MMS User-Agent with spoofed model.
+                hook(trace, tm, "getTypeAllocationCode", null);
+                hook(trace, tm, "getMmsUserAgent",
+                        com.walter.claudewilson.model.PersonaSynth.syntheticMmsUserAgent(
+                                config.build.get("MODEL")));
             }
             try {
                 XposedBridge.hookAllMethods(tm, "getAllCellInfo",

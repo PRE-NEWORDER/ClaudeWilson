@@ -363,6 +363,96 @@ public final class IpGuardPolicy {
         return !rec.isKill();
     }
 
+    /** Action returned by {@link #reconcileProbe} for immediate UI/daemon lock-state sync. */
+    public static final int SYNC_NONE = 0;
+    public static final int SYNC_LOCK = 1;
+    public static final int SYNC_OBSERVE = 2;
+    public static final int SYNC_UNLOCK = 3;
+    public static final int SYNC_ROLL_BASELINE = 4;
+
+    public static final class ProbeSync {
+        public final int action;
+        public final String kind;
+        public final String signalKey;
+        public final boolean rollBaseline;
+
+        public ProbeSync(int action, String kind, String signalKey, boolean rollBaseline) {
+            this.action = action;
+            this.kind = kind == null ? "" : kind;
+            this.signalKey = signalKey == null ? "" : signalKey;
+            this.rollBaseline = rollBaseline;
+        }
+    }
+
+    /**
+     * Reconciles a fresh target-domain network probe against current Bodyguard lock state with
+     * zero polling delay: immediately pre-arm locks on violation, or auto-unlocks an IP-lock as
+     * soon as compliant egress returns. Never unlocks non-IP locks (API/hardware/config).
+     */
+    public static ProbeSync reconcileProbe(String guardMode, Config cfg, String expectedIso,
+                                           String pinnedIp, String pinnedIso,
+                                           boolean isLocked, boolean isIpLocked,
+                                           String liveIp, String liveIso,
+                                           boolean expectProxy, boolean proxyUp,
+                                           Set<String> restrictedIsos) {
+        String mode = BodyguardPolicy.normalizeMode(guardMode);
+        Config c = cfg == null ? Config.defaults() : cfg;
+        String exp = normalizeIso(expectedIso);
+        String ip = liveIp == null ? "" : liveIp.trim();
+        String iso = normalizeIso(liveIso);
+        if (BodyguardPolicy.MODE_OFF.equals(mode) || !c.anyEnabled() || exp.isEmpty()) {
+            return new ProbeSync(SYNC_NONE, "", "", false);
+        }
+        if (isLocked) {
+            if (!isIpLocked) {
+                return new ProbeSync(SYNC_NONE, "", "", false);
+            }
+            if (canAutoUnlockIpLock(c, pinnedIp, exp, ip, iso, expectProxy, proxyUp, restrictedIsos)) {
+                boolean roll = shouldRollBaselineIp(c, pinnedIp, ip, exp, iso);
+                return new ProbeSync(SYNC_UNLOCK, "recovered", "", roll);
+            }
+            return new ProbeSync(SYNC_NONE, "", "", false);
+        }
+        if (iso.isEmpty() && (!expectProxy || proxyUp)) {
+            return new ProbeSync(SYNC_NONE, "", "", false);
+        }
+        Verdict v = evaluateForTarget(mode, c, exp, pinnedIp, pinnedIso,
+                ip, iso, expectProxy, proxyUp, "", restrictedIsos);
+        if (v.isKill()) {
+            return new ProbeSync(SYNC_LOCK, v.kind, v.signalKey, false);
+        }
+        boolean roll = shouldRollBaselineIp(c, pinnedIp, ip, exp, iso);
+        if (v.isWarn()) {
+            return new ProbeSync(SYNC_OBSERVE, v.kind, v.signalKey, roll);
+        }
+        if (v.isAllow() && roll) {
+            return new ProbeSync(SYNC_ROLL_BASELINE, "baseline", "", true);
+        }
+        return new ProbeSync(SYNC_NONE, "", "", false);
+    }
+
+    /**
+     * True when a persisted Bodyguard lock is stale and should be cleared automatically:
+     * <ul>
+     *   <li>In native mode ({@code activeIso} empty): any simulated-region IP/egress lock
+     *       ({@link #isIpFlipSignal}) is no longer applicable and must clear immediately;</li>
+     *   <li>In an active region ({@code activeIso} non-empty): clears {@code config:missing},
+     *       {@code config:corrupt}, empty legacy reasons, or an egress-drift lock whose target ISO
+     *       already matches {@code activeIso}.</li>
+     * </ul>
+     */
+    public static boolean isStaleLockResolved(String activeIso, String effectiveCause) {
+        String cause = effectiveCause == null ? "" : effectiveCause.trim();
+        String isoUp = normalizeIso(activeIso);
+        if (isoUp.isEmpty()) {
+            return isIpFlipSignal(cause);
+        }
+        return "config:missing".equals(cause)
+                || "config:corrupt".equals(cause)
+                || cause.isEmpty()
+                || isoUp.equalsIgnoreCase(parseTargetIsoFromSignal(cause));
+    }
+
     /** Extracts the pre-flip IP (e.g. "1.1.1.1") from {@code ip:flip:1.1.1.1->2.2.2.2}, else "". */
     public static String parsePrevIpFromFlipSignal(String signalKey) {
         if (signalKey == null || !signalKey.startsWith("ip:flip:")) {
@@ -701,6 +791,10 @@ public final class IpGuardPolicy {
                 + "done";
     }
 
+    public static String shellQuickCheckCommand(String selfPkg) {
+        return shellQuickCheckCommand(selfPkg, "");
+    }
+
     /**
      * Builds a shell-safe {@code cmd notification post} invocation using strict single-quote
      * escaping ({@link ShellQuote#quote}) so {@code $}, backticks, and quotes never expand.
@@ -720,11 +814,14 @@ public final class IpGuardPolicy {
     /**
      * Quick single-shot shell verification used by the Unlock button to check whether proxy &amp;
      * egress country have recovered before clearing the UID kill-switch and process lock.
+     * When {@code targetId} is provided, probes that target's split-routing domains first.
      */
-    public static String shellQuickCheckCommand(String selfPkg) {
+    public static String shellQuickCheckCommand(String selfPkg, String targetId) {
         if (!ShellQuote.packageName(selfPkg)) {
             return "echo 'QUICK vpn=0 tproxy=0 ip= cc='";
         }
+        String safeTarget = (targetId != null && targetId.matches("[a-z0-9-]{1,24}"))
+                ? " " + targetId : "";
         return "VPN=0; "
                 + "for d in /sys/class/net/*; do n=\"${d##*/}\"; "
                 + "case \"$n\" in tun*|utun*|wg*|tailscale*|ppp*|warp*) "
@@ -735,7 +832,7 @@ public final class IpGuardPolicy {
                 + "APK=$(pm path " + selfPkg + " 2>/dev/null | cut -d: -f2); "
                 + "EG=''; "
                 + "if [ -n \"$APK\" ]; then "
-                + "EG=$(app_process -Djava.class.path=$APK /system/bin com.walter.claudewilson.Bridge egress 2>/dev/null | grep '^EGRESS ' | head -1); "
+                + "EG=$(app_process -Djava.class.path=$APK /system/bin com.walter.claudewilson.Bridge egress" + safeTarget + " 2>/dev/null | grep '^EGRESS ' | head -1); "
                 + "fi; "
                 + "echo \"QUICK vpn=$VPN tproxy=$TP $EG\"";
     }

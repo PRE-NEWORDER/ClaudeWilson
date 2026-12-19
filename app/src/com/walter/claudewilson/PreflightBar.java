@@ -28,6 +28,7 @@ final class PreflightBar extends UiSection {
         void pickRegion();
         void alignEgress();
         void probeNetwork();
+        void spoofDevice();
     }
 
     private static volatile Boolean expandedOverride;
@@ -187,6 +188,7 @@ final class PreflightBar extends UiSection {
             case PICK_REGION: actions.pickRegion(); break;
             case ALIGN_EGRESS: actions.alignEgress(); break;
             case PROBE_NETWORK: actions.probeNetwork(); break;
+            case SPOOF_DEVICE: actions.spoofDevice(); break;
             default: break;
         }
     }
@@ -198,6 +200,7 @@ final class PreflightBar extends UiSection {
             case PICK_REGION: return Lang.t("选地区", "Region", "地域");
             case ALIGN_EGRESS: return Lang.t("对齐出口", "Align Exit", "出口同期");
             case PROBE_NETWORK: return Lang.t("测出口", "Probe", "測定");
+            case SPOOF_DEVICE: return Lang.t("改机型", "Spoof", "機種変更");
             default: return "";
         }
     }
@@ -233,6 +236,8 @@ final class PreflightBar extends UiSection {
                 return Lang.t("当前出口为机房 IP", "Datacenter ASN exit IP", "DC回線IP");
             case STORE_MISMATCH:
                 return Lang.t("Play 商店国别不一致 ", "Play store mismatch ") + issue.detail;
+            case DOMESTIC_HOST_DEVICE:
+                return Lang.t("国产机型 · 建议修改机型", "Domestic OEM · Spoof suggested", "中国製端末・機種変更推奨");
             case EGRESS_UNPROBED:
                 return Lang.t("尚未探测当前网络出口", "Network exit not probed", "出口未測定");
             default:

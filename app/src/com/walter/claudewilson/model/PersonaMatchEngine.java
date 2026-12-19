@@ -187,6 +187,7 @@ public final class PersonaMatchEngine {
         public final String verdict;
         public final boolean isIdentityField;
         public final boolean hasRestrictedHistory;
+        public final int distinctValueCount;
         public final List<HistoryItem> history;
 
         public FieldRow(String fieldKey, String group, String expectedValue,
@@ -204,6 +205,7 @@ public final class PersonaMatchEngine {
             this.isIdentityField = isIdentityField;
             this.hasRestrictedHistory = hasRestrictedHistory;
             this.history = Collections.unmodifiableList(history);
+            this.distinctValueCount = countDistinctValues(this.history, isIdentityField);
         }
     }
 
@@ -215,6 +217,7 @@ public final class PersonaMatchEngine {
         public final int taintedCount;
         public final int driftCount;
         public final int unobservedCount;
+        public final int multiValueCount;
         public final int matchPercent;
         public final long latestRestrictedLeakAt;
 
@@ -228,6 +231,13 @@ public final class PersonaMatchEngine {
             this.taintedCount = taintedCount;
             this.driftCount = driftCount;
             this.unobservedCount = unobservedCount;
+            int mv = 0;
+            for (FieldRow r : this.rows) {
+                if (r.distinctValueCount > 1) {
+                    mv++;
+                }
+            }
+            this.multiValueCount = mv;
             this.matchPercent = matchPercent;
             this.latestRestrictedLeakAt = latestRestrictedLeakAt;
         }
@@ -401,17 +411,18 @@ public final class PersonaMatchEngine {
     /** Renders a compact, offline Markdown summary (no raw tokens/cookies). */
     public static String exportMarkdown(MatchReport report, PersonaSnapshot expected,
                                         boolean maskIds) {
+        if (expected == null) {
+            return exportObjectiveMarkdown(report, "", "", maskIds);
+        }
         StringBuilder sb = new StringBuilder();
         sb.append("# ClaudeWilson Persona-Match Report\n\n");
-        if (expected != null) {
-            sb.append("- Target: `").append(expected.targetId).append("`\n");
-            sb.append("- Space: `u").append(expected.userId).append("`\n");
-            sb.append("- Persona: `").append(expected.regionIso).append("` / SIM `")
-                    .append(expected.simOp).append("`")
-                    .append(expected.keepRealSim ? " (real-sim)" : "")
-                    .append(" / `").append(expected.locale).append("` / `")
-                    .append(expected.model).append("`\n");
-        }
+        sb.append("- Target: `").append(expected.targetId).append("`\n");
+        sb.append("- Space: `u").append(expected.userId).append("`\n");
+        sb.append("- Persona: `").append(expected.regionIso).append("` / SIM `")
+                .append(expected.simOp).append("`")
+                .append(expected.keepRealSim ? " (real-sim)" : "")
+                .append(" / `").append(expected.locale).append("` / `")
+                .append(expected.model).append("`\n");
         sb.append("- Score: **").append(report.matchPercent).append("%** (")
                 .append(report.matchedCount).append('/').append(report.totalEvaluated)
                 .append(", leaks=").append(report.leakCount)
@@ -428,6 +439,60 @@ public final class PersonaMatchEngine {
                     .append(" | ").append(r.verdict).append(" |\n");
         }
         return sb.toString();
+    }
+
+    /**
+     * Renders a persona-independent objective upload statistics Markdown summary.
+     * Contains only observed values, distinct value counts, and objective risk flags
+     * ({@code RESTRICTED_LEAK} / {@code TAINTED_IDENTITY}).
+     */
+    public static String exportObjectiveMarkdown(MatchReport report, String targetId,
+                                                 String userId, boolean maskIds) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("# ClaudeWilson Upload Ledger\n\n");
+        String tid = nn(targetId).trim();
+        String uid = nn(userId).trim();
+        if (!tid.isEmpty()) {
+            sb.append("- Target: `").append(tid).append("`\n");
+        }
+        if (!uid.isEmpty()) {
+            sb.append("- Space: `u").append(uid).append("`\n");
+        }
+        sb.append("- Observed fields: **").append(report.totalEvaluated).append("** (leaks=")
+                .append(report.leakCount)
+                .append(", tainted=").append(report.taintedCount)
+                .append(", multi-value=").append(report.multiValueCount).append(")\n\n");
+        sb.append("| Field | Group | Latest Uploaded | Values | Source | Status |\n");
+        sb.append("|---|---|---|---|---|---|\n");
+        for (FieldRow r : report.rows) {
+            String val = (r.isIdentityField && maskIds) ? r.maskedLatestValue : r.latestValue;
+            String status = (VERDICT_RESTRICTED_LEAK.equals(r.verdict)
+                    || VERDICT_TAINTED_IDENTITY.equals(r.verdict)) ? r.verdict : "RECORDED";
+            sb.append("| `").append(r.fieldKey).append("` | ").append(r.group)
+                    .append(" | `").append(val.isEmpty() ? "-" : val)
+                    .append("` | ").append(r.distinctValueCount)
+                    .append(" | ").append(r.latestSourceSdk.isEmpty() ? "-" : r.latestSourceSdk)
+                    .append(" | ").append(status).append(" |\n");
+        }
+        return sb.toString();
+    }
+
+    private static int countDistinctValues(List<HistoryItem> history, boolean isIdentityField) {
+        if (history == null || history.isEmpty()) {
+            return 0;
+        }
+        Set<String> distinct = new LinkedHashSet<String>();
+        for (HistoryItem h : history) {
+            if (h == null || h.observedValue == null) {
+                continue;
+            }
+            String v = h.observedValue.trim();
+            if (v.isEmpty()) {
+                continue;
+            }
+            distinct.add(isIdentityField ? v : v.toLowerCase(Locale.ROOT));
+        }
+        return distinct.size();
     }
 
     private static String evaluateSingle(Tables tables, String targetId, String key,

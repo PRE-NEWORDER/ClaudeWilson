@@ -14,9 +14,9 @@ public final class Bridge {
                 System.out.println("usage: Bridge <net|hw|cc|ccclear|ccget|subname|brand|simop|methods>");
                 rc = 1;
             } else if ("net".equals(args[0])) {
-                ShellNetworkProbe.netProbe();
+                ShellNetworkProbe.netProbe(args.length > 1 ? args[1] : "");
             } else if ("egress".equals(args[0])) {
-                ShellNetworkProbe.egressQuick();
+                ShellNetworkProbe.egressQuick(args.length > 1 ? args[1] : "");
             } else if ("guard".equals(args[0])) {
                 IpGuardDaemon.runMain();
             } else if ("hw".equals(args[0])) {
@@ -51,7 +51,11 @@ public final class Bridge {
 
     /** Internal fast egress probe entry for {@link IpGuardDaemon} (keeps ShellNetworkProbe owned by Bridge). */
     static String[] probeEgressFast() {
-        return ShellNetworkProbe.egressQuickRace(2600L);
+        return probeEgressFast("");
+    }
+
+    static String[] probeEgressFast(String targetId) {
+        return ShellNetworkProbe.egressQuickRace(4000L, targetId);
     }
 
     /**

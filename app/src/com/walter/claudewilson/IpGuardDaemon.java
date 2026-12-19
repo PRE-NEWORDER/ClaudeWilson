@@ -370,8 +370,11 @@ final class IpGuardDaemon {
                     engageTempGate(cfg.targetPkg);
                 }
                 scheduleVerification("netlink", tunDrop, false);
+            } else if (cfg.ipCfg.anyEnabled()) {
+                // Offline pre-arm: verify route/egress immediately even while target is stopped
+                // so switching to direct/restricted locks & logs before any launch attempt.
+                scheduleVerification("netlink", tunDrop, false);
             } else {
-                // Even if target isn't alive, wake any waiting readiness check and refresh VPN owner.
                 pulseRouteCondition();
             }
         } else if (!tunDrop && isIpLocked(cfg.targetId)) {
@@ -472,7 +475,8 @@ final class IpGuardDaemon {
             dirtySinceLastVerify = true;
             refreshDynamicVpnPkg();
             boolean locked = isTargetLocked(cfg.targetId);
-            if (!locked && (tempGateEngaged || isTargetAlive(cfg.targetPkg))) {
+            if (!locked && cfg.ipCfg.anyEnabled()) {
+                // Offline pre-arm + live verify: never wait for target launch or 60s poll.
                 scheduleVerification("proxy_switch", false, false);
             } else if (locked && isIpLocked(cfg.targetId)) {
                 scheduleVerification("proxy_switch", false, true);
@@ -480,6 +484,20 @@ final class IpGuardDaemon {
                 releaseTempGateIfUnlocked(cfg);
             }
             return;
+        }
+        // Returning to ClaudeWilson UI: immediately verify for 0s pre-arm lock or instant unlock
+        // (covers quick-settings tile / widget / router switches without waiting for 60s poll).
+        if (cfg.selfPkg.equals(pkg) && cfg.ipCfg.anyEnabled()) {
+            boolean locked = isTargetLocked(cfg.targetId);
+            if (locked && isIpLocked(cfg.targetId)) {
+                scheduleVerification("ui_resume", false, true);
+                return;
+            }
+            long age = System.currentTimeMillis() - lastVerifiedOkMs;
+            if (!locked && (dirtySinceLastVerify || age > 8_000L)) {
+                scheduleVerification("ui_resume", false, false);
+                return;
+            }
         }
         // Target brought to foreground while dirty (e.g. proxy was switched while target was
         // stopped, or >10s since last clean verification): gate & verify immediately unless
@@ -514,10 +532,13 @@ final class IpGuardDaemon {
             if (inProxyApp || tempGateEngaged) {
                 continue;
             }
-            if (isTargetLocked(cfg.targetId) || !isTargetAlive(cfg.targetPkg)) {
+            if (!isScreenAwake()) {
                 continue;
             }
-            if (!isScreenAwake()) {
+            if (isTargetLocked(cfg.targetId)) {
+                if (isIpLocked(cfg.targetId)) {
+                    scheduleVerification("poll60", false, true);
+                }
                 continue;
             }
             scheduleVerification("poll60", false, false);
@@ -641,8 +662,8 @@ final class IpGuardDaemon {
             return;
         }
 
-        // Step 4: Dual-source concurrent egress race in-process (zero ART cold-start!).
-        String[] eg = Bridge.probeEgressFast();
+        // Step 4: Target-domain split-routing concurrent egress race in-process (zero ART cold-start!).
+        String[] eg = Bridge.probeEgressFast(cfg.targetId);
         if ((eg[1] == null || eg[1].isEmpty()) && isCurrentGen(myGen) && !inProxyApp && routeUp) {
             // Transient DNS/socket settle right after route install: one tight event-aware retry.
             synchronized (coordLock) {
@@ -665,7 +686,7 @@ final class IpGuardDaemon {
                 }
                 return;
             }
-            eg = Bridge.probeEgressFast();
+            eg = Bridge.probeEgressFast(cfg.targetId);
         }
         if (!isCurrentGen(myGen) || inProxyApp) {
             // Superseded by a newer network/proxy event -> discard stale probe result!

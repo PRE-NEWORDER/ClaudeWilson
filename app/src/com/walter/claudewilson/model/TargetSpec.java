@@ -31,25 +31,35 @@ public final class TargetSpec {
     private final List<String> identityMarkers;
     private final List<String> integrityMarkers;
     private final List<String> cookieDomains;
+    private final List<String> egressProbeDomains;
 
     public TargetSpec(String id, String packageName, String displayName, String marketUri,
                       String domainRule, int support, String legacyConfigPath) {
         this(id, packageName, displayName, marketUri, domainRule, support, legacyConfigPath,
                 Collections.<String>emptyList(), Collections.<String>emptyList(),
-                Collections.<String>emptyList());
+                Collections.<String>emptyList(), Collections.<String>emptyList());
     }
 
     public TargetSpec(String id, String packageName, String displayName, String marketUri,
                       String domainRule, int support, String legacyConfigPath,
                       List<String> identityMarkers, List<String> integrityMarkers) {
         this(id, packageName, displayName, marketUri, domainRule, support, legacyConfigPath,
-                identityMarkers, integrityMarkers, Collections.<String>emptyList());
+                identityMarkers, integrityMarkers, Collections.<String>emptyList(),
+                Collections.<String>emptyList());
     }
 
     public TargetSpec(String id, String packageName, String displayName, String marketUri,
                       String domainRule, int support, String legacyConfigPath,
                       List<String> identityMarkers, List<String> integrityMarkers,
                       List<String> cookieDomains) {
+        this(id, packageName, displayName, marketUri, domainRule, support, legacyConfigPath,
+                identityMarkers, integrityMarkers, cookieDomains, Collections.<String>emptyList());
+    }
+
+    public TargetSpec(String id, String packageName, String displayName, String marketUri,
+                      String domainRule, int support, String legacyConfigPath,
+                      List<String> identityMarkers, List<String> integrityMarkers,
+                      List<String> cookieDomains, List<String> egressProbeDomains) {
         this.id = requireToken(id, "target id");
         this.packageName = requirePackage(packageName);
         this.displayName = Objects.requireNonNull(displayName, "displayName");
@@ -64,6 +74,7 @@ public final class TargetSpec {
         this.identityMarkers = markers(identityMarkers);
         this.integrityMarkers = markers(integrityMarkers);
         this.cookieDomains = domains(cookieDomains);
+        this.egressProbeDomains = domains(egressProbeDomains);
     }
 
     private static List<String> domains(List<String> values) {
@@ -156,6 +167,11 @@ public final class TargetSpec {
     /** Root domains for browser Custom-Tabs cookie inspection and domain-scoped cleanup. */
     public List<String> cookieDomains() {
         return cookieDomains;
+    }
+
+    /** Target domains supporting /cdn-cgi/trace for split-routing egress verification. */
+    public List<String> egressProbeDomains() {
+        return egressProbeDomains;
     }
 
     /** Canonical per-target payload path read by the Vector module. */

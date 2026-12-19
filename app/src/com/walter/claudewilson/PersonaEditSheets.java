@@ -609,7 +609,7 @@ final class PersonaEditSheets {
     }
 
     // =========================================================================
-    // 3. DEVICE & CSC WORKBENCH SHEET (默认: 整机属性 · 软重启 / 可选: 仅 Hook 零重启)
+    // 3. DEVICE & CSC WORKBENCH SHEET (默认: 仅 Hook 零重启 / 可选: 整机属性软重启)
     // =========================================================================
     static void showDeviceCscSheet(final Context ctx, final Regions.R region,
                                    final String[][] presets, final String[] selfRow,
@@ -622,8 +622,9 @@ final class PersonaEditSheets {
         // Index 0 = selfDevice, 1..N = presets[0..N-1], -1 = custom
         final int[] selectedIdx = new int[]{
                 !hasOverride ? 0 : (customRow != null ? -1 : currentPresetIdx)};
-        // User decision #1: default tier is System Properties + Soft Reboot (hookOnly = false).
-        final boolean[] hookOnly = new boolean[]{hasOverride && currentHookOnly};
+        // Default tier is Hook-Only Instant (zero reboot, safe for temporary root).
+        // Preserve System Properties choice only if the user already had an active non-hookOnly override.
+        final boolean[] hookOnly = new boolean[]{!hasOverride || currentHookOnly};
         final String[] activeBrand = new String[]{"ALL"};
         final String[] searchQuery = new String[]{""};
         final boolean[] cscOpen = new boolean[]{false};
@@ -647,6 +648,20 @@ final class PersonaEditSheets {
                 Lang.t("机型与 CSC · ", "Device & CSC · ", "機種・CSC · ")
                         + (region != null ? Regions.flagOf(region.iso) + " " + region.dispName() : "—"),
                 dialog));
+
+        if (!hasOverride && selfRow.length >= 9
+                && PersonaSynth.isDomesticOemDevice(selfRow[1], selfRow[2], selfRow[3], selfRow[8])) {
+            TextView tip = txt(ctx,
+                    Lang.t("当前为国产机，建议选同品牌国际版（默认仅 Hook 零重启）；注册/登录/内购需配合底层 TEESimulator / TrickyStore 重签硬件证明",
+                            "Domestic OEM detected; prefer same-brand global SKU (Hook-Only default). Sign-up/login/IAP require TEESimulator/TrickyStore attestation",
+                            "中国版端末を検出・同ブランド国際版を推奨（Hook のみ既定）。登録・ログイン・課金時は下層証明モジュール併用を推奨"),
+                    10.5f, AMBER, false);
+            tip.setPadding(dp(ctx, 10), dp(ctx, 7), dp(ctx, 10), dp(ctx, 7));
+            tip.setBackground(box(ctx, 0x1AE5A93B, 0x66E5A93B, 10));
+            LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(-1, -2);
+            tlp.topMargin = dp(ctx, 8);
+            sheet.addView(tip, tlp);
+        }
 
         // Compact search input for fast filtering across 100+ certified presets
         final EditText searchInput = darkInput(ctx, "",
@@ -811,7 +826,7 @@ final class PersonaEditSheets {
             diff.addView(diffLine(ctx, "CSC", cscTag != null ? cscTag : currentHwTag, DIM));
             pinnedHost.addView(diff);
 
-            // Enforcement tier selector (Default: 整机属性 · 软重启)
+            // Enforcement tier selector (Default: 仅 Hook 注入 · 零重启)
             if (selectedIdx[0] != 0) {
                 LinearLayout segBar = new LinearLayout(ctx);
                 segBar.setOrientation(LinearLayout.HORIZONTAL);
@@ -821,26 +836,26 @@ final class PersonaEditSheets {
                 sblp.topMargin = dp(ctx, 8);
                 segBar.setLayoutParams(sblp);
 
-                TextView sysSeg = segButton(ctx,
-                        Lang.t("整机属性 · 软重启", "System · Soft Reboot", "システム · 再起動"),
-                        !hookOnly[0], true);
-                sysSeg.setOnClickListener(v -> {
-                    if (hookOnly[0]) {
-                        hookOnly[0] = false;
-                        render[0].run();
-                    }
-                });
                 TextView hookSeg = segButton(ctx,
                         Lang.t("仅 Hook 注入 · 零重启", "Hook Only · Instant", "Hook のみ · 即時"),
-                        hookOnly[0], false);
+                        hookOnly[0], true);
                 hookSeg.setOnClickListener(v -> {
                     if (!hookOnly[0]) {
                         hookOnly[0] = true;
                         render[0].run();
                     }
                 });
-                segBar.addView(sysSeg, new LinearLayout.LayoutParams(0, -2, 1f));
+                TextView sysSeg = segButton(ctx,
+                        Lang.t("整机属性 · 软重启", "System · Soft Reboot", "システム · 再起動"),
+                        !hookOnly[0], false);
+                sysSeg.setOnClickListener(v -> {
+                    if (hookOnly[0]) {
+                        hookOnly[0] = false;
+                        render[0].run();
+                    }
+                });
                 segBar.addView(hookSeg, new LinearLayout.LayoutParams(0, -2, 1f));
+                segBar.addView(sysSeg, new LinearLayout.LayoutParams(0, -2, 1f));
                 pinnedHost.addView(segBar);
             }
 

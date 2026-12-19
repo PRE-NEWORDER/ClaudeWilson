@@ -334,7 +334,7 @@ public final class AndroidSnapshotCollector {
      */
     private static void collectOptionalRootSignals(Snapshot.Builder builder, String targetPackage) {
         try {
-            if (!com.walter.claudewilson.RootShell.rootReady()) {
+            if (com.walter.claudewilson.RootShell.identity() != com.walter.claudewilson.RootShell.ID_ROOT) {
                 return;
             }
             String safeTarget = ShellQuote.packageName(targetPackage) ? targetPackage : "";

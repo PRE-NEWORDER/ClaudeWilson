@@ -115,6 +115,14 @@ final class SystemPropertiesHooks {
                 }
             }
         }
+        if (!config.build.isEmpty()) {
+            String bl = resolve(config, "ro.bootloader");
+            if (bl != null && !bl.isEmpty()) out.put("ro.bootloader", bl);
+            String bb = resolve(config, "gsm.version.baseband");
+            if (bb != null && !bb.isEmpty()) out.put("gsm.version.baseband", bb);
+            String odm = resolve(config, "ro.boot.product.hardware.sku");
+            if (odm != null && !odm.isEmpty()) out.put("ro.boot.product.hardware.sku", odm);
+        }
         return out;
     }
 
@@ -133,6 +141,30 @@ final class SystemPropertiesHooks {
                     ? HookContext.HOST_RELEASE_OR_CODENAME : null;
         }
         String value = config.props.get(key);
+        if (value == null && HookContext.isModelSpoofed(config)) {
+            if ("ro.bootloader".equals(key)) {
+                String bl = config.build.get("BOOTLOADER");
+                return (bl != null && !bl.isEmpty()) ? bl
+                        : com.walter.claudewilson.model.PersonaSynth.syntheticBootloader(
+                                config.build.get("BRAND"), config.build.get("DEVICE"),
+                                config.build.get("MODEL"), config.build.get("ID"),
+                                config.build.get("VERSION.INCREMENTAL"));
+            }
+            if ("gsm.version.baseband".equals(key)) {
+                String rad = config.build.get("RADIO");
+                return (rad != null && !rad.isEmpty()) ? rad
+                        : com.walter.claudewilson.model.PersonaSynth.syntheticRadioVersion(
+                                config.build.get("BRAND"), config.build.get("DEVICE"),
+                                config.build.get("MODEL"), config.build.get("ID"),
+                                config.build.get("VERSION.INCREMENTAL"));
+            }
+            if ("ro.boot.product.hardware.sku".equals(key)) {
+                String sku = config.build.get("ODM_SKU");
+                if (sku == null || sku.isEmpty()) sku = config.build.get("SKU");
+                if (sku == null || sku.isEmpty()) sku = config.build.get("DEVICE");
+                return sku;
+            }
+        }
         if (value == null && key.endsWith(".build.fingerprint") && key.startsWith("ro.")) {
             value = config.props.get("ro.build.fingerprint");
         }

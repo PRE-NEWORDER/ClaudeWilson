@@ -11,6 +11,7 @@ import com.walter.claudewilson.model.ClaudeChecklist;
 import com.walter.claudewilson.model.RiskModel;
 import com.walter.claudewilson.model.ShellQuote;
 import com.walter.claudewilson.model.Snapshot;
+import com.walter.claudewilson.model.StagingDeltaState;
 import com.walter.claudewilson.model.TargetSpec;
 import com.walter.claudewilson.platform.Diag;
 
@@ -44,10 +45,12 @@ final class ClaudeRiskCollector {
     private static final long FAST_RAW_TTL_MS = 45000L;
     private static volatile String cachedRawKey = "";
     private static volatile Map<String, String> cachedRaw;
+    private static volatile Map<String, String> cachedManifest;
     private static volatile long cachedRawAt;
 
     static void invalidateCache() {
         cachedRaw = null;
+        cachedManifest = null;
         cachedRawKey = "";
         cachedRawAt = 0L;
     }
@@ -74,19 +77,44 @@ final class ClaudeRiskCollector {
         boolean live = false;
         String pidOut = "";
         String freshPayload = null;
+        String statManifestRaw = null;
+        String spoolRaw = null;
+        long spoolReqOffset = LedgerIngestor.spoolOffset(spec.id());
         if (privileged && ShellQuote.packageName(spec.packageName())) {
-            String probe = RootShell.run(
-                    "echo \"LOC=$(cmd locale get-app-locales " + spec.packageName() + userOpt
+            String probeCmd = "echo \"LOC=$(cmd locale get-app-locales " + spec.packageName() + userOpt
                     + " 2>/dev/null | tr '\\n' ' ')\"; echo \"PID=$(pidof "
                     + spec.packageName() + " 2>/dev/null)\"; printf '@@PAYLOAD\\n'; "
                     + "head -c 8192 /data/local/tmp/claudewilson/" + spec.id()
-                    + ".json 2>/dev/null", 8704);
+                    + ".json 2>/dev/null";
+            if (root) {
+                String sf = com.walter.claudewilson.model.TelemetryRingCodec.spoolPath(spec.id());
+                probeCmd = probeCmd + "; printf '\\n@@SPOOL\\n'; "
+                        + "if [ -f " + sf + " ]; then SZ=$(stat -c '%s' " + sf + " 2>/dev/null); "
+                        + "echo \"SZ=$SZ\"; [ -n \"$SZ\" ] && [ \"$SZ\" -gt " + spoolReqOffset
+                        + " ] && tail -c +" + (spoolReqOffset + 1L) + " " + sf
+                        + " 2>/dev/null | head -c 57344; else echo MISSING; fi";
+            }
+            if (root && !fast) {
+                probeCmd = probeCmd + "; printf '\\n@@STAT\\n'; "
+                        + statManifestScript(spec.packageName(), spaceUser);
+            }
+            String probe = RootShell.run(probeCmd, 81920);
             String localeOut = "";
             if (probe != null) {
-                int payloadMark = probe.indexOf("@@PAYLOAD\n");
-                String head = payloadMark >= 0 ? probe.substring(0, payloadMark) : probe;
+                int statMark = probe.indexOf("@@STAT\n");
+                String beforeStat = statMark >= 0 ? probe.substring(0, statMark) : probe;
+                if (statMark >= 0) {
+                    statManifestRaw = probe.substring(statMark + 7);
+                }
+                int spoolMark = beforeStat.indexOf("@@SPOOL\n");
+                String beforeSpool = spoolMark >= 0 ? beforeStat.substring(0, spoolMark) : beforeStat;
+                if (spoolMark >= 0) {
+                    spoolRaw = beforeStat.substring(spoolMark + 8);
+                }
+                int payloadMark = beforeSpool.indexOf("@@PAYLOAD\n");
+                String head = payloadMark >= 0 ? beforeSpool.substring(0, payloadMark) : beforeSpool;
                 if (payloadMark >= 0) {
-                    freshPayload = probe.substring(payloadMark + 10);
+                    freshPayload = beforeSpool.substring(payloadMark + 10);
                 }
                 for (String ln : head.split("\\n")) {
                     if (ln.startsWith("LOC=")) localeOut = ln.substring(4);
@@ -97,9 +125,26 @@ final class ClaudeRiskCollector {
             running = pidOut.matches("\\d+(\\s+\\d+)*");
         }
         if (root && ShellQuote.packageName(spec.packageName())) {
+            // Detect uninstall+reinstall via firstInstallTime so pre-reinstall caches never taint.
+            long currInstall = packageFirstInstallTime(context, spec.packageName());
+            long prevInstall = readAndUpdateInstallTime(context, spec.id(), spaceUser, currInstall);
+            if (prevInstall > 0L && currInstall > 0L && prevInstall != currInstall) {
+                LedgerIngestor.onTargetReinstalled(context, spec.id(), spaceUser);
+                invalidateCache();
+            } else if (spoolRaw != null) {
+                int drained = LedgerIngestor.ingestSpoolSection(
+                        context, spec.id(), spaceUser, spoolRaw, spoolReqOffset);
+                if (drained < 0) {
+                    new RootActions(context).ensureTelemetrySpool(spec, spaceUser);
+                }
+            }
+
             String key = spec.packageName() + ":" + spaceUser;
             long nowMs = android.os.SystemClock.elapsedRealtime();
             Map<String, String> raw = null;
+            boolean anyFileChanged = false;
+            boolean dbChanged = false;
+            boolean diagChanged = false;
             if (fast && key.equals(cachedRawKey) && cachedRaw != null
                     && (nowMs - cachedRawAt) < FAST_RAW_TTL_MS) {
                 raw = new LinkedHashMap<String, String>(cachedRaw);
@@ -107,25 +152,62 @@ final class ClaudeRiskCollector {
                     raw.put("payload", freshPayload);
                 }
             } else {
-                String dump = RootShell.run(script(spec.packageName(), spaceUser), 196608, 25000L);
-                if (dump == null || dump.startsWith("exc:") || dump.startsWith("timeout:")
-                        || !dump.contains("@@device_id")) {
-                    Diag.warn("risk", "claude file read failed for " + spec.packageName(), null);
-                } else {
-                    raw = sections(dump);
-                    cachedRawKey = key;
-                    cachedRaw = raw;
+                String manifestOut = statManifestRaw != null ? statManifestRaw
+                        : RootShell.run(statManifestScript(spec.packageName(), spaceUser), 8192, 5000L);
+                Map<String, String> currManifest =
+                        StagingDeltaState.parsePathStatManifest(manifestOut, spec.id());
+                boolean hasCache = key.equals(cachedRawKey) && cachedRaw != null
+                        && cachedManifest != null && !currManifest.isEmpty();
+                StagingDeltaState.DeltaResult delta = hasCache
+                        ? StagingDeltaState.diff(cachedManifest, currManifest, prevInstall, currInstall)
+                        : null;
+                if (hasCache && delta != null && !delta.anyChanged) {
+                    raw = new LinkedHashMap<String, String>(cachedRaw);
+                    if (freshPayload != null) {
+                        raw.put("payload", freshPayload);
+                    }
                     cachedRawAt = nowMs;
+                } else {
+                    java.util.Set<String> onlySections = (hasCache && delta != null)
+                            ? delta.changedSections : null;
+                    String dump = RootShell.run(
+                            script(spec.packageName(), spaceUser, onlySections), 262144, 25000L);
+                    if (dump == null || dump.startsWith("exc:") || dump.startsWith("timeout:")
+                            || (onlySections == null && !dump.contains("@@device_id"))) {
+                        Diag.warn("risk", "claude file read failed for " + spec.packageName(), null);
+                    } else {
+                        Map<String, String> fetched = sections(dump);
+                        if (hasCache && cachedRaw != null) {
+                            raw = new LinkedHashMap<String, String>(cachedRaw);
+                            raw.putAll(fetched);
+                        } else {
+                            raw = fetched;
+                        }
+                        if (freshPayload != null) {
+                            raw.put("payload", freshPayload);
+                        }
+                        cachedRawKey = key;
+                        cachedRaw = raw;
+                        cachedManifest = currManifest.isEmpty() ? null : currManifest;
+                        cachedRawAt = nowMs;
+                        anyFileChanged = true;
+                        dbChanged = onlySections == null
+                                || StagingDeltaState.transportDbChanged(onlySections);
+                        diagChanged = onlySections == null
+                                || StagingDeltaState.diagnosticArchiveChanged(onlySections);
+                    }
                 }
             }
             if (raw != null) {
                 parse(raw, data);
-                applyTelemetry(context, spec, raw, data);
-                if (!fast) {
-                    LedgerIngestor.ingestCollectorData(context, spec.id(), spaceUser, data);
-                    LedgerIngestor.ingestDiagnosticArchive(context, spec.id(), spaceUser, raw);
+                applyTelemetry(context, spec, raw, data, anyFileChanged, dbChanged);
+                if (!fast && anyFileChanged) {
+                    LedgerIngestor.ingestCollectorData(context, spec.id(), spaceUser, data, false);
+                    if (diagChanged) {
+                        LedgerIngestor.ingestDiagnosticArchive(context, spec.id(), spaceUser, raw);
+                    }
                 }
-                BodyguardExitReader.harvest(context, spec, spaceUser, !fast);
+                BodyguardExitReader.harvest(context, spec, spaceUser, !fast && anyFileChanged);
                 if (!data.containsKey("target_app")) {
                     put(data, "target_app", packageVersion(context, spec.packageName()));
                 }
@@ -170,6 +252,12 @@ final class ClaudeRiskCollector {
 
         String growthbook = raw.get("growthbook");
         put(out, "growthbook_unit", json(growthbook, "anonymousId", true));
+        String outbox = raw.get("event_outbox");
+        String outboxId = firstNonNull(
+                json(outbox, "device_id", true),
+                json(outbox, "anonymous_id", true),
+                json(outbox, "unit_id", true));
+        put(out, "event_outbox", outboxId);
 
         String segment = raw.get("segment_prefs");
         put(out, "segment_anonymous", xml(segment, "segment.anonymousId"));
@@ -244,6 +332,51 @@ final class ClaudeRiskCollector {
                 json(payload, "PRODUCT", false),
                 json(payload, "HARDWARE", false),
                 model));
+        boolean deviceSpoofed = payloadBool(payload, "deviceSpoofed");
+        boolean keepRealSim = payloadBool(payload, "keepRealSim");
+        put(out, "payload_device_spoofed", deviceSpoofed ? "true" : "false");
+        String payloadIso = json(payload, "country", false);
+        String payloadLoc = json(payload, "locale", false);
+        boolean overseas = com.walter.claudewilson.model.PersonaSynth.isOverseasPersona(payloadIso, payloadLoc);
+        String payloadAid = json(payload, "androidId", false);
+        if (payload != null && !payload.trim().isEmpty()) {
+            String wvPrefix = payloadAid != null && payloadAid.length() >= 8
+                    ? payloadAid.substring(0, 8) : "seeded";
+            put(out, "target_widevine", "synth:L1/HDCP6 (" + wvPrefix + ")");
+            put(out, "target_wifi_caps", overseas
+                    ? (deviceSpoofed ? "wapi=off caps=aligned(14)" : "wapi=off caps=host-native")
+                    : "wapi=passthrough");
+            put(out, "target_ime_usb", overseas
+                    ? "ime=overseas-allowlist usb=hidden"
+                    : "ime=passthrough usb=hidden");
+            String simMode = keepRealSim ? "real" : "synthetic";
+            put(out, "target_hw_ext", deviceSpoofed
+                    ? ("model=" + (model != null ? model : "?")
+                            + " bl/sku/radio=aligned tac=suppressed sim=" + simMode)
+                    : ("model=host-native sim=" + simMode));
+        }
+        String ks = raw.get("keystore_module");
+        if (ks != null && !ks.trim().isEmpty()) {
+            put(out, "keystore_module", ks.trim().replace('\n', ' '));
+        }
+    }
+
+    private static boolean payloadBool(String payload, String key) {
+        if (payload == null || key == null) return false;
+        String needle = "\"" + key + "\":";
+        int idx = payload.indexOf(needle);
+        if (idx < 0) return false;
+        int start = idx + needle.length();
+        while (start < payload.length() && payload.charAt(start) == ' ') start++;
+        return payload.regionMatches(true, start, "true", 0, 4);
+    }
+
+    private static String firstNonNull(String... values) {
+        if (values == null) return null;
+        for (String v : values) {
+            if (v != null && !v.isEmpty()) return v;
+        }
+        return null;
     }
 
     private static void put(Map<String, String> out, String key, String value) {
@@ -252,7 +385,8 @@ final class ClaudeRiskCollector {
         }
     }
 
-    private static String script(String pkg, String user) {
+    /** Single-process stat call (~22ms vs ~368ms for 29 subshell forks). */
+    private static String statManifestScript(String pkg, String user) {
         StringBuilder s = new StringBuilder();
         if ("0".equals(user)) {
             s.append("P=/proc/1/root/data/data/").append(pkg)
@@ -262,72 +396,158 @@ final class ClaudeRiskCollector {
                     .append("; [ -d \"$P\" ] || P=/data/user/").append(user).append("/")
                     .append(pkg).append(";\n");
         }
-        section(s, "device_id",
+        s.append("stat -c '%n|%Y:%s' ")
+                .append("\"$P/shared_prefs/device_id_prefs.xml\" ")
+                .append("\"$P\"/shared_prefs/analytics-android-*.xml ")
+                .append("\"$P/files/INSTALLATION\" ")
+                .append("\"$P/files/datastores/sift_queue.preferences_pb\" ")
+                .append("\"$P/cache/sentry\" ")
+                .append("\"$P\"/cache/datadog-*/datastore_v0/rum/anonymous_id_key ")
+                .append("\"$P\"/no_backup/PersistedInstallation.*.json ")
+                .append("\"$P/files/global/global_bootstrap/cache.json\" ")
+                .append("\"$P/files/global/event_outbox/events.jsonl\" ")
+                .append("\"$P\"/files/acc_*/org_*/event_outbox/events.jsonl ")
+                .append("\"$P/shared_prefs/app_prefs.xml\" ")
+                .append("\"$P/shared_prefs/analytics_state.xml\" ")
+                .append("\"$P\"/shared_prefs/trusted_device_*.xml ")
+                .append("\"$P/databases/com.google.android.datatransport.events\" ")
+                .append("\"$P/databases/com.google.android.datatransport.events-wal\" ")
+                .append("\"$P/cache/cw-telemetry/events.jsonl\" ")
+                .append("\"$P\"/shared_prefs/user_cookies_*.xml ")
+                .append("\"$P/files/hookcheck.txt\" ")
+                .append("\"$P\"/cache/sentry/*/.scope-cache/breadcrumbs.json ")
+                .append("\"$P\"/cache/sentry/*/.scope-cache/tags.json ")
+                .append("\"$P\"/cache/datadog-*/last_view_event 2>/dev/null || true\n");
+        return s.toString();
+    }
+
+    private static boolean want(java.util.Set<String> only, String sec) {
+        return only == null || only.contains(sec);
+    }
+
+    private static String script(String pkg, String user, java.util.Set<String> only) {
+        StringBuilder s = new StringBuilder();
+        if ("0".equals(user)) {
+            s.append("P=/proc/1/root/data/data/").append(pkg)
+                    .append("; [ -d \"$P\" ] || P=/data/data/").append(pkg).append(";\n");
+        } else {
+            s.append("P=/proc/1/root/data/user/").append(user).append("/").append(pkg)
+                    .append("; [ -d \"$P\" ] || P=/data/user/").append(user).append("/")
+                    .append(pkg).append(";\n");
+        }
+        if (want(only, "device_id")) section(s, "device_id",
                 "head -c 1024 \"$P/shared_prefs/device_id_prefs.xml\" 2>/dev/null");
-        section(s, "segment_prefs",
+        if (want(only, "segment_prefs")) section(s, "segment_prefs",
                 "F=$(ls \"$P\"/shared_prefs/analytics-android-*.xml 2>/dev/null | head -1); "
                         + "[ -n \"$F\" ] && head -c 8192 \"$F\"");
-        section(s, "sift_installation",
+        if (want(only, "sift_installation")) section(s, "sift_installation",
                 "head -c 128 \"$P/files/INSTALLATION\" 2>/dev/null");
-        section(s, "sift_fingerprint",
+        if (want(only, "sift_fingerprint")) section(s, "sift_fingerprint",
                 "F=\"$P/files/datastores/sift_queue.preferences_pb\"; "
                         + "[ -f \"$F\" ] && grep -a -o -E '[0-9a-fA-F]{64}' \"$F\" | tail -1");
-        section(s, "sentry_installation",
+        if (want(only, "sentry_installation")) section(s, "sentry_installation",
                 "find \"$P/cache/sentry\" -maxdepth 3 -name installation_id "
                         + "-exec head -1 {} \\; 2>/dev/null | head -1");
-        section(s, "datadog",
+        if (want(only, "datadog")) section(s, "datadog",
                 "F=$(ls -d \"$P\"/cache/datadog-* 2>/dev/null | head -1); "
                         + "[ -n \"$F\" ] && head -c 256 "
                         + "\"$F/datastore_v0/rum/anonymous_id_key\"");
-        section(s, "firebase_fid",
+        if (want(only, "firebase_fid")) section(s, "firebase_fid",
                 "F=$(ls \"$P\"/no_backup/PersistedInstallation.*.json 2>/dev/null | head -1); "
                         + "[ -n \"$F\" ] && grep -a -o '\"Fid\":\"[^\"]*\"' \"$F\" | head -1");
-        section(s, "growthbook",
+        if (want(only, "growthbook")) section(s, "growthbook",
                 "F=\"$P/files/global/global_bootstrap/cache.json\"; "
                         + "[ -f \"$F\" ] && grep -a -o '\"anonymousId\":\"[^\"]*\"' "
                         + "\"$F\" | tail -1");
-        section(s, "app_prefs",
+        if (want(only, "event_outbox")) section(s, "event_outbox",
+                "F=\"$P/files/global/event_outbox/events.jsonl\"; "
+                        + "[ -f \"$F\" ] && tail -n 10 \"$F\" 2>/dev/null; "
+                        + "A=$(ls \"$P\"/files/acc_*/org_*/event_outbox/events.jsonl 2>/dev/null | head -1); "
+                        + "[ -n \"$A\" ] && tail -n 10 \"$A\" 2>/dev/null");
+        if (want(only, "app_prefs")) section(s, "app_prefs",
                 "head -c 8192 \"$P/shared_prefs/app_prefs.xml\" 2>/dev/null");
-        section(s, "analytics_state",
+        if (want(only, "analytics_state")) section(s, "analytics_state",
                 "head -c 4096 \"$P/shared_prefs/analytics_state.xml\" 2>/dev/null");
-        section(s, "trusted_device",
+        if (want(only, "trusted_device")) section(s, "trusted_device",
                 "F=$(ls \"$P\"/shared_prefs/trusted_device_*.xml 2>/dev/null | head -1); "
                         + "if [ -n \"$F\" ]; then echo FILE=1; head -c 8192 \"$F\"; "
                         + "else echo FILE=0; fi");
-        section(s, "transport",
+        if (want(only, "transport") || want(only, "transport_wal")) section(s, "transport",
                 "F=\"$P/databases/com.google.android.datatransport.events\"; "
                         + "[ -f \"$F\" ] && strings \"$F\" | grep -a -E "
                         + "'^(country|locale|mcc_mnc|tz-offset|fingerprint|net-type|mobile-subtype|os-build|os-uild|manufacturer|model|device|product|hardware|sdk-version|application_build)' | tail -80");
-        section(s, "journal",
+        if (want(only, "journal")) section(s, "journal",
                 "F=\"$P/cache/cw-telemetry/events.jsonl\"; "
                         + "[ -f \"$F\" ] && cat \"$F\" 2>/dev/null");
-        section(s, "cookies",
+        if (want(only, "cookies")) section(s, "cookies",
                 "F=$(ls \"$P\"/shared_prefs/user_cookies_*.xml 2>/dev/null | head -1); "
                         + "if [ -n \"$F\" ]; then for N in _cfuvid sessionKeyV3; do "
                         + "C=$(grep -a -o \"$N\" \"$F\" | wc -l); echo \"$C $N\"; done; fi");
-        section(s, "hookcheck",
+        if (want(only, "hookcheck")) section(s, "hookcheck",
                 "cat \"$P/files/hookcheck.txt\" 2>/dev/null; "
                         + "for F in \"$P\"/files/hookcheck.*.txt; do "
                         + "[ -f \"$F\" ] || continue; "
                         + "echo \"process_file=$(basename \"$F\")\"; cat \"$F\"; done");
-        section(s, "payload",
+        if (only == null) section(s, "payload",
                 "F=/data/local/tmp/claudewilson/claude.json; "
                         + "[ -f \"$F\" ] && head -c 8192 \"$F\"");
-        section(s, "sentry_breadcrumbs",
+        if (only == null) section(s, "keystore_module",
+                "M=none; "
+                        + "for D in /data/adb/modules/TEESimulator /data/adb/modules/teesimulator "
+                        + "/data/adb/modules/OhMyKeymint /data/adb/modules/tricky_store; do "
+                        + "[ -d \"$D\" ] && [ ! -f \"$D/disable\" ] && M=$(basename \"$D\") && break; done; "
+                        + "[ \"$M\" = none ] && [ -d /data/adb/tricky_store ] && M=tricky_store_dir; "
+                        + "KB=absent; "
+                        + "for K in /data/adb/tricky_store/keybox.xml /data/adb/teesim/real_keybox.xml "
+                        + "/data/adb/teesim/keybox.xml /data/adb/omk/keybox.xml; do "
+                        + "[ -s \"$K\" ] && KB=present && break; done; "
+                        + "TF=/data/adb/tricky_store/target.txt; "
+                        + "[ -f \"$TF\" ] || TF=/data/adb/teesim/target.txt; "
+                        + "CL=missing; GM=missing; "
+                        + "if [ -f \"$TF\" ]; then "
+                        + "tr -d '\\r' < \"$TF\" | grep -qE '^com\\.anthropic\\.claude!' && CL=gen || "
+                        + "(tr -d '\\r' < \"$TF\" | grep -qE '^com\\.anthropic\\.claude([? \t]|$)' && CL=listed); "
+                        + "tr -d '\\r' < \"$TF\" | grep -qE '^com\\.google\\.android\\.gms!' && GM=gen || "
+                        + "(tr -d '\\r' < \"$TF\" | grep -qE '^com\\.google\\.android\\.gms([? \t]|$)' && GM=listed); "
+                        + "fi; "
+                        + "echo \"module=$M keybox=$KB claude=$CL gms=$GM\"");
+        if (want(only, "sentry_breadcrumbs")) section(s, "sentry_breadcrumbs",
                 "F=$(ls \"$P\"/cache/sentry/*/.scope-cache/breadcrumbs.json 2>/dev/null | head -1); "
-                        + "[ -f \"$F\" ] && tr '\\000' ' ' < \"$F\" | head -c 32768");
-        section(s, "sentry_tags_full",
+                        + "[ -f \"$F\" ] && tr '\\000' ' ' < \"$F\" | head -c 131072");
+        if (want(only, "sentry_tags_full")) section(s, "sentry_tags_full",
                 "F=$(ls \"$P\"/cache/sentry/*/.scope-cache/tags.json 2>/dev/null | head -1); "
-                        + "[ -f \"$F\" ] && head -c 4096 \"$F\"");
-        section(s, "sentry_envelopes",
+                        + "[ -f \"$F\" ] && head -c 8192 \"$F\"");
+        if (want(only, "sentry_envelopes")) section(s, "sentry_envelopes",
                 "find \"$P/cache/sentry\" -maxdepth 3 -name '*.envelope' 2>/dev/null | wc -l");
-        section(s, "datadog_view",
+        if (want(only, "datadog_view")) section(s, "datadog_view",
                 "F=$(ls \"$P\"/cache/datadog-*/last_view_event 2>/dev/null | head -1); "
-                        + "[ -f \"$F\" ] && tr '\\000' ' ' < \"$F\" | head -c 4096");
-        section(s, "bootstrap_cache",
+                        + "[ -f \"$F\" ] && tr '\\000' ' ' < \"$F\" | head -c 65536");
+        if (want(only, "bootstrap_cache")) section(s, "bootstrap_cache",
                 "F=\"$P/files/global/global_bootstrap/cache.json\"; "
-                        + "[ -f \"$F\" ] && head -c 16384 \"$F\"");
+                        + "[ -f \"$F\" ] && head -c 65536 \"$F\"");
         return s.toString();
+    }
+
+    private static long packageFirstInstallTime(Context context, String pkg) {
+        if (context == null || pkg == null) return 0L;
+        try {
+            PackageInfo info = context.getPackageManager().getPackageInfo(pkg, 0);
+            return info == null ? 0L : info.firstInstallTime;
+        } catch (Throwable ignored) {
+            return 0L;
+        }
+    }
+
+    private static long readAndUpdateInstallTime(Context context, String targetId,
+                                                 String userId, long curr) {
+        if (context == null || curr <= 0L) return 0L;
+        android.content.SharedPreferences p = context.getSharedPreferences("ledger_meta", 0);
+        String k = "install_ts." + targetId + "." + userId;
+        long prev = p.getLong(k, 0L);
+        if (prev != curr) {
+            p.edit().putLong(k, curr).apply();
+        }
+        return prev;
     }
 
     private static void section(StringBuilder out, String name, String command) {
@@ -395,15 +615,25 @@ final class ClaudeRiskCollector {
      * upload deletes its rows, so the live queue alone cannot answer what the target last saw.
      */
     private static void applyTelemetry(Context context, TargetSpec spec,
-            Map<String, String> raw, Map<String, String> data) {
+            Map<String, String> raw, Map<String, String> data,
+            boolean anyFileChanged, boolean dbChanged) {
         String target = spec.id();
         String live = raw.get("transport");
         boolean readable = live == null
                 || (!live.startsWith("exc:") && !live.startsWith("timeout:"));
-        Map<String, String> transport = keyPrefix(live);
-        TelemetryStore.ingest(context, target, transport, "datatransport");
-        TelemetryStore.ingestJournal(context, target, raw.get("journal"));
-        TelemetryStore.ingestDatabase(context, target, spec.packageName());
+        if (anyFileChanged) {
+            if (dbChanged) {
+                boolean dbOk = TelemetryStore.ingestDatabase(context, target, spec.packageName());
+                if (!dbOk) {
+                    Map<String, String> transport = keyPrefix(live);
+                    TelemetryStore.ingest(context, target, transport, "datatransport");
+                }
+            }
+            String journal = raw.get("journal");
+            if (journal != null && !journal.isEmpty()) {
+                TelemetryStore.ingestJournal(context, target, journal);
+            }
+        }
 
         Map<String, TelemetryStore.Entry> stored = TelemetryStore.read(context, target);
         fill(data, stored, "transport_country", "country");
@@ -426,18 +656,20 @@ final class ClaudeRiskCollector {
         }
         data.put("transport_readable", readable ? "1" : "0");
 
-        Map<String, String> extra = new LinkedHashMap<String, String>();
-        Map<String, String> hook = parseHook(raw.get("hookcheck"));
-        for (Map.Entry<String, String> item : hook.entrySet()) {
-            extra.put("hook." + item.getKey(), item.getValue());
-        }
-        Map<String, String> cookies = counts(raw.get("cookies"));
-        if (cookies != null) {
-            for (Map.Entry<String, String> item : cookies.entrySet()) {
-                extra.put("cookie." + item.getKey(), item.getValue());
+        if (anyFileChanged) {
+            Map<String, String> extra = new LinkedHashMap<String, String>();
+            Map<String, String> hook = parseHook(raw.get("hookcheck"));
+            for (Map.Entry<String, String> item : hook.entrySet()) {
+                extra.put("hook." + item.getKey(), item.getValue());
             }
+            Map<String, String> cookies = counts(raw.get("cookies"));
+            if (cookies != null) {
+                for (Map.Entry<String, String> item : cookies.entrySet()) {
+                    extra.put("cookie." + item.getKey(), item.getValue());
+                }
+            }
+            TelemetryStore.ingest(context, target, extra, "snapshot");
         }
-        TelemetryStore.ingest(context, target, extra, "snapshot");
     }
 
     private static void fill(Map<String, String> data,

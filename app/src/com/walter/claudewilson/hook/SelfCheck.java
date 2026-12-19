@@ -366,7 +366,100 @@ final class SelfCheck {
         out.append("proxy=").append(value(() -> {
             ConnectivityManager cm = (ConnectivityManager) context.getSystemService(
                     Context.CONNECTIVITY_SERVICE);
-            return cm == null || cm.getDefaultProxy() == null ? "none" : "present";
+            String cmVal = cm == null || cm.getDefaultProxy() == null ? "none" : "present";
+            android.net.Network active = cm != null ? cm.getActiveNetwork() : null;
+            android.net.LinkProperties lp = (cm != null && active != null)
+                    ? cm.getLinkProperties(active) : null;
+            String lpVal = lp == null || lp.getHttpProxy() == null ? "none" : "present";
+            return "cm:" + cmVal + ",lp:" + lpVal;
+        })).append('\n');
+        out.append("proxy_api=").append(value(() -> {
+            @SuppressWarnings("deprecation")
+            String dh = android.net.Proxy.getDefaultHost();
+            @SuppressWarnings("deprecation")
+            int dp = android.net.Proxy.getDefaultPort();
+            @SuppressWarnings("deprecation")
+            String ch = android.net.Proxy.getHost(context);
+            @SuppressWarnings("deprecation")
+            int cp = android.net.Proxy.getPort(context);
+            return "defHost:" + dh + ",defPort:" + dp + ",host:" + ch + ",port:" + cp;
+        })).append('\n');
+        out.append("proxy_sysprop=").append(value(() -> {
+            String prevHttp = System.getProperty("http.proxyHost");
+            String prevSocks = System.getProperty("socksProxyHost");
+            try {
+                System.setProperty("http.proxyHost", "127.0.0.1");
+                System.setProperty("socksProxyHost", "127.0.0.1");
+                String h = System.getProperty("http.proxyHost");
+                String s = System.getProperty("socksProxyHost");
+                String sd = System.getProperty("socksProxyHost", "fallback");
+                return "http:" + h + ",socks:" + s + ",socksDef:" + sd;
+            } finally {
+                if (prevHttp == null) System.clearProperty("http.proxyHost");
+                else System.setProperty("http.proxyHost", prevHttp);
+                if (prevSocks == null) System.clearProperty("socksProxyHost");
+                else System.setProperty("socksProxyHost", prevSocks);
+            }
+        })).append('\n');
+        out.append("proxy_settings=").append(value(() -> {
+            android.content.ContentResolver cr = context.getContentResolver();
+            String gHttp = Settings.Global.getString(cr, "http_proxy");
+            String gHost = Settings.Global.getString(cr, "global_http_proxy_host");
+            String gPort = Settings.Global.getString(cr, "global_http_proxy_port");
+            String gSocks = Settings.Global.getString(cr, "socks_proxy");
+            return "http:" + gHttp + ",host:" + gHost + ",port:" + gPort + ",socks:" + gSocks;
+        })).append('\n');
+        out.append("v261210=").append(value(() -> {
+            TelephonyManager tm = (TelephonyManager) context.getSystemService(
+                    Context.TELEPHONY_SERVICE);
+            String dataRoam = "na";
+            try { dataRoam = String.valueOf(tm != null && tm.isDataRoamingEnabled()); } catch (Throwable t) { dataRoam = "err:" + t.getClass().getSimpleName(); }
+            String icc = "na";
+            try { icc = String.valueOf(tm != null && tm.hasIccCard()); } catch (Throwable t) { icc = "err:" + t.getClass().getSimpleName(); }
+            String simSt = "na";
+            try { simSt = String.valueOf(tm != null ? tm.getSimState() : -1); } catch (Throwable t) { simSt = "err:" + t.getClass().getSimpleName(); }
+            String tac = "na";
+            try { tac = String.valueOf(tm != null ? tm.getTypeAllocationCode() : null); } catch (Throwable t) { tac = "err:" + t.getClass().getSimpleName(); }
+            String mmsUa = "na";
+            try { mmsUa = String.valueOf(tm != null ? tm.getMmsUserAgent() : null); } catch (Throwable t) { mmsUa = "err:" + t.getClass().getSimpleName(); }
+            int pkgSrc = -1;
+            try {
+                android.content.pm.InstallSourceInfo isi = context.getPackageManager()
+                        .getInstallSourceInfo(context.getPackageName());
+                if (isi != null) pkgSrc = isi.getPackageSource();
+            } catch (Throwable ignored) {}
+            String appSetIpc = "na";
+            android.os.Parcel parcel = android.os.Parcel.obtain();
+            try {
+                parcel.writeInterfaceToken("com.google.android.gms.appset.internal.IAppSetIdCallback");
+                parcel.writeString("11111111-2222-4333-8444-555555555555");
+                parcel.setDataPosition(0);
+                parcel.enforceInterface("com.google.android.gms.appset.internal.IAppSetIdCallback");
+                appSetIpc = parcel.readString();
+            } catch (Throwable t) {
+                appSetIpc = "err:" + t.getClass().getSimpleName();
+            } finally {
+                parcel.recycle();
+            }
+            String appSetSp = "na";
+            try {
+                appSetSp = context.getSharedPreferences("app_set_id_storage", Context.MODE_PRIVATE)
+                        .getString("app_set_id", "raw-fallback");
+            } catch (Throwable t) {
+                appSetSp = "err:" + t.getClass().getSimpleName();
+            }
+            return "spoofed=" + HookContext.isModelSpoofed(config)
+                    + ",bl=" + android.os.Build.BOOTLOADER
+                    + ",odm=" + android.os.Build.ODM_SKU
+                    + ",radio=" + android.os.Build.getRadioVersion()
+                    + ",dataRoam=" + dataRoam
+                    + ",icc=" + icc
+                    + ",simSt=" + simSt
+                    + ",tac=" + tac
+                    + ",mmsUa=" + mmsUa
+                    + ",pkgSrc=" + pkgSrc
+                    + ",appSetIpc=" + appSetIpc
+                    + ",appSetSp=" + appSetSp;
         })).append('\n');
         out.append("native=").append(NativeHooks.isReady() ? 1 : 0).append('\n');
         return out.toString();

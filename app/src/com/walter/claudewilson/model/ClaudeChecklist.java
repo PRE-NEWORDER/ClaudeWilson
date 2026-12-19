@@ -43,6 +43,9 @@ public final class ClaudeChecklist {
         out.add(spec("sdk.growthbook.unit",
                 IDENTITY, "files/global/global_bootstrap/cache.json",
                 YES, "reset-local-identity", false, false, null));
+        out.add(spec("sdk.event_outbox",
+                IDENTITY, "files/global/event_outbox/events.jsonl",
+                YES, "reset-local-identity", false, false, null));
         out.add(spec("sdk.segment.anonymous", IDENTITY,
                 "shared_prefs/analytics-android-*.xml",
                 YES, "reset-local-identity", false, false, null));
@@ -115,6 +118,9 @@ public final class ClaudeChecklist {
         out.add(spec("integrity.installer", INTEGRITY,
                 "PackageManager installSourceInfo",
                 BOUNDARY, "cannot-change", true, false, null));
+        out.add(spec("integrity.keystore_module", INTEGRITY,
+                "keystore2 module (TEESimulator / TrickyStore / OhMyKeymint) + keybox",
+                NO, "cannot-change", false, false, null));
 
         out.add(spec("transport.cfuvid", TRANSPORT,
                 "shared_prefs/user_cookies_*.xml",
@@ -197,6 +203,18 @@ public final class ClaudeChecklist {
                 NO, "hook-payload", false, false, null));
         out.add(spec("target.ipv6_spoof", TARGET,
                 "target self-check spoofed IPv6 address from hook",
+                NO, "hook-payload", false, false, null));
+        out.add(spec("target.widevine", TARGET,
+                "MediaDrm deviceUniqueId / securityLevel / HDCP",
+                NO, "hook-payload", false, false, null));
+        out.add(spec("target.wifi_caps", TARGET,
+                "WifiManager isWapiSupported / 14 capability gates",
+                NO, "hook-payload", false, false, null));
+        out.add(spec("target.ime_usb", TARGET,
+                "InputMethodManager allowlist + UsbManager empty",
+                NO, "hook-payload", false, false, null));
+        out.add(spec("target.hw_ext", TARGET,
+                "Build BOOTLOADER/ODM_SKU/Radio + Telephony TAC/hasIccCard",
                 NO, "hook-payload", false, false, null));
 
         out.add(spec("system.locale", SYSTEM, "getprop persist.sys.locale",
@@ -338,6 +356,7 @@ public final class ClaudeChecklist {
         List<CheckItem> out = new ArrayList<CheckItem>();
         out.add(value(item("device.id"), data.get("device_id")));
         out.add(value(item("sdk.growthbook.unit"), data.get("growthbook_unit")));
+        out.add(value(item("sdk.event_outbox"), data.get("event_outbox")));
         out.add(value(item("sdk.segment.anonymous"), data.get("segment_anonymous")));
         out.add(segmentUser(item("sdk.segment.user"), data));
         out.add(value(item("sdk.segment.device"), data.get("segment_device")));
@@ -371,6 +390,7 @@ public final class ClaudeChecklist {
                         : null));
         out.add(value(item("integrity.tls"), data.get("tls_exposed")));
         out.add(value(item("integrity.installer"), data.get("installer")));
+        out.add(keystoreModuleItem(item("integrity.keystore_module"), data, snapshot));
 
         out.add(value(item("transport.cfuvid"), count(data.get("cfuvid"))));
         out.add(value(item("transport.session"), count(data.get("session"))));
@@ -439,6 +459,10 @@ public final class ClaudeChecklist {
                 mergeNetAddresses(hook.get("iface_ips"), hook.get("link_addrs")),
                 live && detailed));
         out.add(hook(item("target.ipv6_spoof"), hook.get("ipv6_spoof"), live && detailed));
+        out.add(value(item("target.widevine"), data.get("target_widevine")));
+        out.add(value(item("target.wifi_caps"), data.get("target_wifi_caps")));
+        out.add(value(item("target.ime_usb"), data.get("target_ime_usb")));
+        out.add(value(item("target.hw_ext"), data.get("target_hw_ext")));
 
         out.add(value(item("system.locale"), text(snapshot.prop("persist.sys.locale"))));
         out.add(value(item("system.product_locale"),
@@ -510,6 +534,29 @@ public final class ClaudeChecklist {
             return null;
         }
         return value.value();
+    }
+
+    private static CheckItem keystoreModuleItem(CheckItem spec, java.util.Map<String, String> data,
+                                                Snapshot snapshot) {
+        String raw = data.get("keystore_module");
+        if (raw == null || raw.isEmpty()) {
+            return spec.unreadable();
+        }
+        boolean spoofed = "true".equalsIgnoreCase(data.get("payload_device_spoofed"));
+        boolean domestic = snapshot != null && snapshot.build() != null
+                && PersonaSynth.isDomesticOemDevice(
+                        snapshot.build().brand(),
+                        snapshot.build().manufacturer(),
+                        snapshot.build().model(),
+                        snapshot.build().fingerprint());
+        boolean ready = !raw.contains("module=none")
+                && raw.contains("keybox=present")
+                && raw.contains("claude=gen");
+        if (spoofed && domestic && !ready) {
+            return spec.withValue(raw + " [tier2-mismatch-risk]")
+                    .withNote("sync1_tier2_mismatch_risk");
+        }
+        return spec.withValue(raw);
     }
 
     private static String strongBoxValue(Snapshot snapshot) {

@@ -473,20 +473,68 @@ final class NetworkHooks {
             XposedBridge.log("ClaudeWilsonHook networkinfo: " + t);
         }
 
-        // ---- System.getProperty: hide proxy system properties ----
+        // ---- System.getProperty: hide HTTP/HTTPS/FTP/SOCKS proxy system properties ----
         try {
             XposedBridge.hookAllMethods(System.class, "getProperty",
                     new XC_MethodHook(XC_MethodHook.PRIORITY_HIGHEST) {
                         @Override protected void beforeHookedMethod(MethodHookParam param) {
-                            if (param.args.length == 0) return;
+                            if (param.args.length == 0 || param.args[0] == null) return;
                             String key = String.valueOf(param.args[0]);
-                            if (key.matches("(?i)^(https?|socks)\\.proxy.*")) {
-                                param.setResult(null);
+                            if (com.walter.claudewilson.model.NetworkRules.isProxySystemProperty(key)) {
+                                param.setResult(param.args.length >= 2 ? param.args[1] : null);
                             }
                         }
                     });
         } catch (Throwable t) {
             XposedBridge.log("ClaudeWilsonHook sysprops: " + t);
+        }
+
+        // ---- android.net.Proxy: hide static host/port getters ----
+        try {
+            Class<?> proxyCls = XposedHelpers.findClassIfExists("android.net.Proxy", loader);
+            if (proxyCls != null) {
+                XC_MethodReplacement nullStr = new XC_MethodReplacement() {
+                    @Override protected Object replaceHookedMethod(MethodHookParam param) {
+                        return null;
+                    }
+                };
+                XC_MethodReplacement negPort = new XC_MethodReplacement() {
+                    @Override protected Object replaceHookedMethod(MethodHookParam param) {
+                        return -1;
+                    }
+                };
+                XposedBridge.hookAllMethods(proxyCls, "getHost", nullStr);
+                XposedBridge.hookAllMethods(proxyCls, "getDefaultHost", nullStr);
+                XposedBridge.hookAllMethods(proxyCls, "getPort", negPort);
+                XposedBridge.hookAllMethods(proxyCls, "getDefaultPort", negPort);
+            }
+        } catch (Throwable t) {
+            XposedBridge.log("ClaudeWilsonHook android.net.Proxy: " + t);
+        }
+
+        // ---- Settings.Global / Secure / System: hide http_proxy & global_http_proxy_* ----
+        try {
+            XC_MethodHook settingsProxyHook = new XC_MethodHook(XC_MethodHook.PRIORITY_HIGHEST) {
+                @Override protected void beforeHookedMethod(MethodHookParam param) {
+                    if (param.args.length < 2 || param.args[1] == null) return;
+                    String key = String.valueOf(param.args[1]);
+                    if (com.walter.claudewilson.model.NetworkRules.isProxySettingKey(key)) {
+                        param.setResult(null);
+                    }
+                }
+            };
+            for (String clsName : new String[]{
+                    "android.provider.Settings$Global",
+                    "android.provider.Settings$Secure",
+                    "android.provider.Settings$System"}) {
+                Class<?> sc = XposedHelpers.findClassIfExists(clsName, loader);
+                if (sc != null) {
+                    XposedBridge.hookAllMethods(sc, "getString", settingsProxyHook);
+                    XposedBridge.hookAllMethods(sc, "getStringForUser", settingsProxyHook);
+                }
+            }
+        } catch (Throwable t) {
+            XposedBridge.log("ClaudeWilsonHook settings proxy: " + t);
         }
     }
 

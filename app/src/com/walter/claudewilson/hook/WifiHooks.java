@@ -37,6 +37,7 @@ final class WifiHooks {
     static void install(ClassLoader loader, HookConfig config) {
         classLoader = loader;
         installCountryCodeHook(loader, config);
+        installCapabilityHooks(loader, config);
         if (config.wifi.isEmpty()) {
             status = "off";
             return;
@@ -115,6 +116,65 @@ final class WifiHooks {
                     param.setResult(upperIso);
                 }
             });
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /**
+     * Aligns {@code WifiManager.is*Supported()} hardware capability probes without requiring
+     * fine-location permission (these probes only require {@code ACCESS_WIFI_STATE}):
+     * <ul>
+     *   <li>Without device spoofing: only suppresses China-specific {@code isWapiSupported() = false}
+     *       on overseas personas, letting real hardware answer band/standard queries truthfully.</li>
+     *   <li>With device spoofing: aligns all 14 capability/standard queries to the spoofed flagship.</li>
+     * </ul>
+     */
+    private static void installCapabilityHooks(ClassLoader loader, HookConfig config) {
+        String iso = config.countryCodeHint != null && config.countryCodeHint.matches("[A-Za-z]{2}")
+                ? config.countryCodeHint
+                : (config.simCountryIso != null && config.simCountryIso.matches("[A-Za-z]{2}")
+                ? config.simCountryIso : "");
+        boolean deviceSpoofed = config.deviceSpoofed;
+        if (iso.isEmpty() && !deviceSpoofed) {
+            return;
+        }
+        final String upperIso = iso.toUpperCase(java.util.Locale.ROOT);
+        try {
+            Class<?> manager = XposedHelpers.findClass("android.net.wifi.WifiManager", loader);
+            for (final String methodName : com.walter.claudewilson.model.PersonaSynth.WIFI_CAPABILITY_METHODS) {
+                final Boolean expected = com.walter.claudewilson.model.PersonaSynth
+                        .wifiCapabilitySupport(methodName, upperIso, HookContext.HOST_SDK_INT,
+                                deviceSpoofed);
+                if (expected == null) {
+                    continue;
+                }
+                try {
+                    XposedBridge.hookAllMethods(manager, methodName,
+                            new XC_MethodHook(XC_MethodHook.PRIORITY_HIGHEST) {
+                        @Override protected void afterHookedMethod(MethodHookParam param) {
+                            param.setResult(expected);
+                        }
+                    });
+                } catch (Throwable ignored) {
+                }
+            }
+            if (deviceSpoofed) {
+                try {
+                    XposedBridge.hookAllMethods(manager, "isWifiStandardSupported",
+                            new XC_MethodHook(XC_MethodHook.PRIORITY_HIGHEST) {
+                        @Override protected void afterHookedMethod(MethodHookParam param) {
+                            if (param.args != null && param.args.length >= 1
+                                    && param.args[0] instanceof Integer) {
+                                int std = ((Integer) param.args[0]).intValue();
+                                param.setResult(Boolean.valueOf(
+                                        com.walter.claudewilson.model.PersonaSynth
+                                                .wifiStandardSupport(std, HookContext.HOST_SDK_INT)));
+                            }
+                        }
+                    });
+                } catch (Throwable ignored) {
+                }
+            }
         } catch (Throwable ignored) {
         }
     }

@@ -20,7 +20,7 @@ final class NetworkAssessment {
         final String text, vpn;
         /** Package configured as always-on in VPN settings, or empty when off. */
         final String alwaysOn;
-        final String egIp, egCc, egCity, egTz, egOrg;
+        final String egIp, egCc, egCity, egTz, egOrg, egVia;
         /** 1 = matches the selected region, 0 = differs, -1 = nothing to compare. */
         final int egState;
         final boolean egDatacenter;
@@ -28,6 +28,10 @@ final class NetworkAssessment {
         final boolean egRestricted;
         /** True when kernel transparent proxy (iptables REDIRECT/TPROXY/DNS-53) is active without VpnService. */
         final boolean tproxyDetected;
+        /** True when target UID is explicitly excluded from an active local VPN or TProxy chain. */
+        final boolean routeBypassed;
+        /** RSI footer alert code from {@link NetworkRules#classifyFooter}. */
+        final int footerCode;
         /** True when global Settings.Global.http_proxy is set and may leak proxy metadata. */
         final boolean globalProxySet;
         /** True when custom Private DNS (mode=hostname) is bypassing tunnel DNS interception. */
@@ -41,9 +45,9 @@ final class NetworkAssessment {
         final String routeLabel, routeDetail;
 
         Result(String text, String vpn, String alwaysOn,
-               String egIp, String egCc, String egCity, String egTz, String egOrg,
+               String egIp, String egCc, String egCity, String egTz, String egOrg, String egVia,
                int egState, boolean egDatacenter, boolean egRestricted,
-               boolean tproxyDetected, boolean globalProxySet,
+               boolean tproxyDetected, boolean routeBypassed, int footerCode, boolean globalProxySet,
                boolean privateDnsBypass, String privateDnsSpec,
                int dnsState, String dnsLabel, String dnsDetail,
                int v6State, String v6Label, String v6Detail,
@@ -57,10 +61,13 @@ final class NetworkAssessment {
             this.egCity = egCity;
             this.egTz = egTz;
             this.egOrg = egOrg;
+            this.egVia = egVia;
             this.egState = egState;
             this.egDatacenter = egDatacenter;
             this.egRestricted = egRestricted;
             this.tproxyDetected = tproxyDetected;
+            this.routeBypassed = routeBypassed;
+            this.footerCode = footerCode;
             this.globalProxySet = globalProxySet;
             this.privateDnsBypass = privateDnsBypass;
             this.privateDnsSpec = privateDnsSpec;
@@ -99,6 +106,7 @@ final class NetworkAssessment {
         String egCity = nn(eg.get("city")).replace('_', ' ').trim();
         String egTz = nn(eg.get("tz")).trim();
         String egOrg = nn(eg.get("org")).trim();
+        String egVia = nn(eg.get("via")).trim();
         boolean hostingFlag = "1".equals(nn(eg.get("hosting")));
         boolean proxyFlag = "1".equals(nn(eg.get("proxy")));
         boolean hasCc = !egCc.isEmpty();
@@ -117,66 +125,78 @@ final class NetworkAssessment {
         int tptcpCount = parseIntSafe(lk.get("tptcp"));
         boolean tproxyDns = dns53Count > 0;
         boolean tproxyDetected = lastVpn.isEmpty() && (dns53Count > 0 || tptcpCount > 0);
+        String kernelTun = cleanNull(rt.get("ktun"));
+        boolean hasKernelTun = lastVpn.isEmpty() && !tproxyDetected && !kernelTun.isEmpty();
+        boolean hasLocalTunnel = !lastVpn.isEmpty() || tproxyDetected || hasKernelTun;
 
         String gproxy = cleanNull(lk.get("gproxy"));
         boolean globalProxySet = !gproxy.isEmpty() && !":0".equals(gproxy);
 
-        // 1. DNS evaluation (Private DNS bypass > Fake-IP > TProxy DNS-53 > VPN redir-host > Direct leak)
+        // 1. DNS evaluation (RSI tool-agnostic classifier: soft-router/eSIM/overseas DNS is neutral, not a leak)
         Map<String, String> df = kv(raw, "DNSFAKE");
-        int dnsState = -1;
-        String dnsLabel = "—";
-        String dnsDetail = Lang.t("未获取到 DNS 解析样本", "no DNS sample", "DNS 観測なし");
-        if (privateDnsBypass) {
-            dnsState = 0;
-            boolean cnDot = NetworkRules.isDomesticPrivateDns(pdnsSpec);
-            dnsLabel = cnDot ? Lang.t("国产 DoT", "CN DoT", "国内 DoT")
-                    : Lang.t("私有DNS绕过", "DoT bypass", "DoT 迂回");
-            dnsDetail = "private_dns=" + pdnsSpec
-                    + Lang.t(" · 绕过隧道 DNS 拦截", " · bypasses tunnel DNS");
-        } else if (!df.isEmpty()) {
-            int total = 0, fake = 0, failed = 0;
-            for (Map.Entry<String, String> e : df.entrySet()) {
-                if (!e.getKey().contains(".")) continue;
-                String value = e.getValue();
-                if (value == null || value.isEmpty() || value.startsWith("err")) {
-                    failed++;
-                    continue;
-                }
-                total++;
-                boolean allFake = true;
-                for (String addr : value.split("\\+")) {
-                    if (addr.isEmpty()) continue;
-                    if (!NetworkRules.isFakeIp(addr)) {
-                        allFake = false;
-                        break;
-                    }
-                }
-                if (allFake) fake++;
+        int total = 0, fake = 0, failed = 0;
+        for (Map.Entry<String, String> e : df.entrySet()) {
+            if (!e.getKey().contains(".")) continue;
+            String value = e.getValue();
+            if (value == null || value.isEmpty() || value.startsWith("err")) {
+                failed++;
+                continue;
             }
-            if (total == 0) {
-                dnsState = -1;
-                dnsLabel = "—";
-                dnsDetail = "dns err=" + failed;
-            } else if (fake == total) {
-                dnsState = 1;
+            total++;
+            boolean allFake = true;
+            for (String addr : value.split("\\+")) {
+                if (addr.isEmpty()) continue;
+                if (!NetworkRules.isFakeIp(addr)) {
+                    allFake = false;
+                    break;
+                }
+            }
+            if (allFake) fake++;
+        }
+        int dnsClass = NetworkRules.classifyDns(
+                privateDnsBypass, total, fake, tproxyDns, hasLocalTunnel, egRestricted);
+        int dnsState = NetworkRules.dnsStateOf(dnsClass);
+        String dnsLabel;
+        String dnsDetail;
+        switch (dnsClass) {
+            case NetworkRules.DNS_PRIVATE_BYPASS: {
+                boolean cnDot = NetworkRules.isDomesticPrivateDns(pdnsSpec);
+                dnsLabel = cnDot ? Lang.t("国产 DoT", "CN DoT", "国内 DoT")
+                        : Lang.t("私有DNS绕过", "DoT bypass", "DoT 迂回");
+                dnsDetail = "private_dns=" + pdnsSpec
+                        + Lang.t(" · 绕过隧道 DNS 拦截", " · bypasses tunnel DNS");
+                break;
+            }
+            case NetworkRules.DNS_FAKE_IP:
                 dnsLabel = "Fake-IP";
                 dnsDetail = fake + "/" + total + " (198.18.x / fc00::)"
                         + (failed > 0 ? " err=" + failed : "");
-            } else if (tproxyDns) {
-                dnsState = 1;
+                break;
+            case NetworkRules.DNS_TPROXY:
                 dnsLabel = Lang.t("透明代理", "TProxy", "透過");
                 dnsDetail = "iptables 53 · redir-host (dns53=" + dns53Count + ")";
-            } else if (!lastVpn.isEmpty() && !egRestricted) {
-                dnsState = 1;
+                break;
+            case NetworkRules.DNS_TUNNEL:
                 dnsLabel = Lang.t("隧道解析", "Tunnel DNS", "トンネル");
                 dnsDetail = "redir-host · " + Lang.t("无私有 DNS 绕过", "no Private DNS bypass")
                         + " (" + total + "/" + total + ")";
-            } else {
-                dnsState = 0;
-                dnsLabel = Lang.t("直连解析", "Direct DNS", "直接解決");
-                dnsDetail = Lang.t("未检测到隧道 DNS 接管（Fake-IP ", "unproxied DNS (fake-ip ")
+                break;
+            case NetworkRules.DNS_RESTRICTED_DIRECT:
+                dnsLabel = Lang.t("禁区直连", "CN DNS", "制限直結");
+                dnsDetail = Lang.t("无隧道且出口落入禁区（Fake-IP ", "unproxied restricted egress (fake-ip ")
                         + fake + "/" + total + ")";
-            }
+                break;
+            case NetworkRules.DNS_EXTERNAL_OK:
+                dnsLabel = Lang.t("常规解析", "External DNS", "通常解決");
+                dnsDetail = Lang.t("外部链路常规解析（软路由/eSIM/直连）",
+                        "external link DNS (router/eSIM/direct)")
+                        + " (" + total + "/" + total + ")";
+                break;
+            default:
+                dnsLabel = "—";
+                dnsDetail = failed > 0 ? ("dns err=" + failed)
+                        : Lang.t("未获取到 DNS 解析样本", "no DNS sample", "DNS 観測なし");
+                break;
         }
 
         // 2. IPv6 egress evaluation (local leak + v4/v6 cross-country mismatch)
@@ -216,81 +236,100 @@ final class NetworkAssessment {
         }
 
         // 3. UDP / STUN evaluation
-        String uip = ud.get("ip");
+        String uip = nn(ud.get("ip"));
         String ucc = nn(ud.get("cc")).toUpperCase(Locale.ROOT);
         String uvia = nn(ud.get("via"));
+        String source = "dns53".equals(uvia) ? Lang.t("DNS 回退", "DNS fallback")
+                : "stun".equals(uvia) ? "STUN" : "UDP";
+        String udpDetail = source + " " + uip + (ucc.isEmpty() ? "" : " (" + ucc + ")");
         int udpState;
         String udpLabel;
-        String udpDetail;
-        if (uip == null || uip.isEmpty()) {
-            udpState = -1;
-            udpLabel = "—";
-            udpDetail = "STUN unread";
-        } else if ("timeout".equals(uip) || "err".equals(uip)) {
-            udpState = 1;
-            udpLabel = Lang.t("已阻断", "Blocked", "遮断");
-            udpDetail = "STUN " + uip + Lang.t(" · 无 UDP 泄露面", " · no UDP leak surface", " · 漏洩なし");
-        } else if (uip.equals(egIp)) {
-            udpState = 1;
-            udpLabel = Lang.t("同出口", "Aligned", "同出口");
-            udpDetail = "STUN " + uip + (ucc.isEmpty() ? "" : " (" + ucc + ")");
-        } else {
-            boolean same = !ucc.isEmpty() && !egCc.isEmpty() && ucc.equalsIgnoreCase(egCc);
-            udpState = same ? 1 : 0;
-            udpLabel = same ? Lang.t("同国出口", "Same CC", "同国")
-                    : Lang.t("跨国泄露", "Leaked", "実出口");
-            udpDetail = "STUN " + uip + (ucc.isEmpty() ? "" : " (" + ucc + ")")
-                    + (uvia.isEmpty() ? "" : " [" + uvia + "]");
+        switch (NetworkRules.classifyUdp(uvia, uip, ucc, egIp, egCc)) {
+            case SAME_IP:
+                udpState = 1;
+                udpLabel = Lang.t("同出口", "Aligned", "同出口");
+                break;
+            case SAME_COUNTRY:
+                udpState = 1;
+                udpLabel = Lang.t("同国出口", "Same CC", "同国");
+                break;
+            case CROSS_COUNTRY:
+                udpState = 0;
+                udpLabel = Lang.t("跨国泄露", "Leaked", "実出口");
+                break;
+            default:
+                udpState = -1;
+                udpLabel = Lang.t("出口未知", "Unknown");
+                if (uip.isEmpty()) {
+                    udpLabel = "—";
+                    udpDetail = "STUN unread";
+                }
+                break;
         }
 
-        // 4. Target App Route Verification (real VPN UidRanges / iptables TProxy UID check)
+        // 4. Target App Route Verification (RSI universal tool-agnostic classifier)
         int targetUid = parseIntSafe(rt.get("uid"));
         int uidBypass = parseIntSafe(rt.get("uidbypass"));
         String uidRanges = cleanNull(rt.get("uidranges"));
-        int routeState;
+        int routeClass = NetworkRules.classifyRoute(
+                !lastVpn.isEmpty(), targetUid, uidRanges,
+                tproxyDetected, uidBypass, hasKernelTun, egRestricted);
+        int routeState = NetworkRules.routeStateOf(routeClass);
+        boolean routeBypassed = NetworkRules.isRouteBypassed(routeClass);
+        int footerCode = NetworkRules.classifyFooter(
+                routeClass, egRestricted, privateDnsBypass,
+                !lastVpn.isEmpty(), !lapp.isEmpty());
         String routeLabel;
         String routeDetail;
-        if (!lastVpn.isEmpty()) {
-            if (targetUid > 0 && !uidRanges.isEmpty()) {
-                boolean covered = NetworkRules.uidInRanges(targetUid, uidRanges);
-                routeState = covered ? 1 : 0;
-                routeLabel = covered ? Lang.t("已入隧道", "In VPN", "VPN 内")
-                        : Lang.t("绕过 VPN", "Bypassed", "VPN 迂回");
+        switch (routeClass) {
+            case NetworkRules.ROUTE_IN_VPN:
+                routeLabel = Lang.t("已入隧道", "In VPN", "VPN 内");
                 routeDetail = targetName + " (uid=" + targetUid + ") "
-                        + (covered ? Lang.t("已纳入 VPN 路由", "routed via ") + " · " + lastVpn
-                        : Lang.t("被 VPN 分应用排除！", "excluded from VPN UidRanges!"));
-            } else {
-                routeState = 1;
+                        + Lang.t("已纳入 VPN 路由", "routed via ") + " · " + lastVpn;
+                break;
+            case NetworkRules.ROUTE_BYPASS_VPN:
+                routeLabel = Lang.t("绕过 VPN", "Bypassed", "VPN 迂回");
+                routeDetail = targetName + " (uid=" + targetUid + ") "
+                        + Lang.t("被 VPN 分应用排除！", "excluded from VPN UidRanges!");
+                break;
+            case NetworkRules.ROUTE_VPN_ON:
                 routeLabel = Lang.t("VPN 接管", "VPN On", "VPN 有効");
                 routeDetail = targetName + " · " + lastVpn
                         + (targetUid > 0 ? " (uid=" + targetUid + ")" : "");
-            }
-        } else if (tproxyDetected) {
-            if (uidBypass > 0) {
-                routeState = 0;
+                break;
+            case NetworkRules.ROUTE_BYPASS_TPROXY:
                 routeLabel = Lang.t("绕过代理", "Bypassed", "迂回");
                 routeDetail = targetName + " (uid=" + targetUid + ") "
                         + Lang.t("命中 iptables RETURN 放行规则！", "excluded by iptables owner RETURN!");
-            } else {
-                routeState = 1;
+                break;
+            case NetworkRules.ROUTE_TPROXY:
                 routeLabel = Lang.t("透明代理", "TProxy", "透過代理");
                 routeDetail = targetName + (targetUid > 0 ? " (uid=" + targetUid + ")" : "")
                         + " · REDIRECT/TProxy (tcp=" + tptcpCount + ", dns53=" + dns53Count + ")";
-            }
-        } else {
-            boolean directRisk = egRestricted || (hasCc && hasRegion && !matches);
-            routeState = directRisk ? 0 : -1;
-            routeLabel = directRisk ? Lang.t("直连裸奔", "Direct", "直通")
-                    : Lang.t("无隧道", "No tunnel", "トンネル無");
-            routeDetail = targetName + Lang.t(" 未检测到 VPN 或内核透明代理",
-                    " no VpnService or kernel TProxy detected");
+                break;
+            case NetworkRules.ROUTE_KERNEL_TUN:
+                routeLabel = Lang.t("内核隧道", "Kernel TUN", "TUN 経路");
+                routeDetail = targetName + (targetUid > 0 ? " (uid=" + targetUid + ")" : "")
+                        + " · " + kernelTun + " (UP)";
+                break;
+            case NetworkRules.ROUTE_RESTRICTED_DIRECT:
+                routeLabel = Lang.t("禁区直连", "Banned Direct", "制限直結");
+                routeDetail = targetName + Lang.t(" 无本机隧道且出口落入禁区 (", " no local tunnel & restricted egress (")
+                        + egCc + ")";
+                break;
+            default:
+                routeLabel = hasCc ? Lang.t("外部链路", "External", "外部経路")
+                        : Lang.t("无本机隧道", "No local TUN", "TUN なし");
+                routeDetail = targetName + Lang.t(" 走外部网络（软路由/eSIM/海外直连，无本机排除风险）",
+                        " uses external link (router/eSIM/direct; no local exclusion)");
+                break;
         }
 
         return new Result(
                 s.toString(), lastVpn, lapp,
-                egIp, egCc, egCity, egTz, egOrg,
+                egIp, egCc, egCity, egTz, egOrg, egVia,
                 !hasCc || !hasRegion ? -1 : matches ? 1 : 0,
-                dcAsn, egRestricted, tproxyDetected, globalProxySet,
+                dcAsn, egRestricted, tproxyDetected, routeBypassed, footerCode, globalProxySet,
                 privateDnsBypass, pdnsSpec,
                 dnsState, dnsLabel, dnsDetail,
                 v6State, v6Label, v6Detail,

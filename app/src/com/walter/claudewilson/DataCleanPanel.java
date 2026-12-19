@@ -693,6 +693,9 @@ final class DataCleanPanel extends UiSection {
             ClaudeRiskCollector.invalidateCache();
             ChatGptRiskCollector.invalidateCache();
             final boolean ok = DataClean.ok(out);
+            if (ok) {
+                LedgerIngestor.clearAll(getApplicationContext(), target.id(), Dashboard.activeUserId());
+            }
             final boolean hooked = ssaidHooked.getAsBoolean();
             DataClean.Snapshot after = DataClean.inspect(getApplicationContext(), target, hooked);
             CACHE.put(target.id(), after);

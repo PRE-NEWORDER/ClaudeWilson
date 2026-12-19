@@ -52,8 +52,60 @@ final class BuildHooks {
                         HookContext.HOST_RELEASE_OR_CODENAME);
             }
             installFingerprintedPartitionsHook(build, loader, config);
+            installSpoofedFirmwareHooks(build, config);
         } catch (Throwable t) {
             XposedBridge.log("ClaudeWilsonHook build hooks: " + t);
+        }
+    }
+
+    /**
+     * When device model spoofing is active ({@code !config.build.isEmpty()}), aligns
+     * {@code Build.BOOTLOADER}, {@code Build.ODM_SKU}, and {@code Build.getRadioVersion()} with
+     * the spoofed persona so firmware/baseband probes cannot expose the host OEM. Left untouched
+     * when keeping the native host model.
+     */
+    private static void installSpoofedFirmwareHooks(Class<?> build, HookConfig config) {
+        if (!HookContext.isModelSpoofed(config)) {
+            return;
+        }
+        String brand = config.build.get("BRAND");
+        String device = config.build.get("DEVICE");
+        String model = config.build.get("MODEL");
+        String id = config.build.get("ID");
+        String inc = config.build.get("VERSION.INCREMENTAL");
+        String bootloader = config.build.get("BOOTLOADER");
+        if (bootloader == null || bootloader.isEmpty()) {
+            bootloader = PersonaSynth.syntheticBootloader(brand, device, model, id, inc);
+        }
+        setOptionalStaticString(build, "BOOTLOADER", bootloader);
+
+        String odmSku = config.build.get("ODM_SKU");
+        if (odmSku == null || odmSku.isEmpty()) {
+            odmSku = config.build.get("SKU");
+        }
+        if (odmSku == null || odmSku.isEmpty()) {
+            odmSku = device;
+        }
+        if (odmSku != null && !odmSku.isEmpty()) {
+            setOptionalStaticString(build, "ODM_SKU", odmSku);
+        }
+
+        String radioVal = config.build.get("RADIO");
+        if (radioVal == null || radioVal.isEmpty()) {
+            radioVal = PersonaSynth.syntheticRadioVersion(brand, device, model, id, inc);
+        }
+        final String finalRadio = radioVal;
+        try {
+            XposedBridge.hookAllMethods(build, "getRadioVersion",
+                    new XC_MethodHook(XC_MethodHook.PRIORITY_HIGHEST) {
+                @Override protected void afterHookedMethod(MethodHookParam param) {
+                    param.setResult(finalRadio);
+                }
+            });
+        } catch (Throwable t) {
+            if (HookEntry.debugLog) {
+                XposedBridge.log("ClaudeWilsonHook build.getRadioVersion: " + t);
+            }
         }
     }
 

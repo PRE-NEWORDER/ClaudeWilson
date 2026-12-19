@@ -10,6 +10,7 @@ import com.walter.claudewilson.model.ChatGptChecklist;
 import com.walter.claudewilson.model.RiskModel;
 import com.walter.claudewilson.model.ShellQuote;
 import com.walter.claudewilson.model.Snapshot;
+import com.walter.claudewilson.model.StagingDeltaState;
 import com.walter.claudewilson.model.TargetSpec;
 import com.walter.claudewilson.platform.Diag;
 
@@ -36,14 +37,20 @@ final class ChatGptRiskCollector {
     private static final Pattern UUID = Pattern.compile(
             "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}");
     private static final Pattern HEX32 = Pattern.compile("[0-9a-fA-F]{32}");
+    private static final Pattern PLAY_COUNTRY_PAT = Pattern.compile(
+            "\"play_store_country\"\\s*:\\s*\"([A-Za-z]{2})\"");
+    private static final Pattern CF_RAY_ID_PAT = Pattern.compile(
+            "cf_ray_id[^A-Za-z0-9-]*([A-Za-z0-9-]+)");
 
     private static final long FAST_RAW_TTL_MS = 45000L;
     private static volatile String cachedRawKey = "";
     private static volatile Map<String, String> cachedRaw;
+    private static volatile Map<String, String> cachedManifest;
     private static volatile long cachedRawAt;
 
     static void invalidateCache() {
         cachedRaw = null;
+        cachedManifest = null;
         cachedRawKey = "";
         cachedRawAt = 0L;
     }
@@ -70,19 +77,44 @@ final class ChatGptRiskCollector {
         boolean live = false;
         String pidOut = "";
         String freshPayload = null;
+        String statManifestRaw = null;
+        String spoolRaw = null;
+        long spoolReqOffset = LedgerIngestor.spoolOffset(spec.id());
         if (privileged && ShellQuote.packageName(spec.packageName())) {
-            String probe = RootShell.run(
-                    "echo \"LOC=$(cmd locale get-app-locales " + spec.packageName() + userOpt
+            String probeCmd = "echo \"LOC=$(cmd locale get-app-locales " + spec.packageName() + userOpt
                     + " 2>/dev/null | tr '\\n' ' ')\"; echo \"PID=$(pidof "
                     + spec.packageName() + " 2>/dev/null)\"; printf '@@PAYLOAD\\n'; "
                     + "head -c 8192 /data/local/tmp/claudewilson/" + spec.id()
-                    + ".json 2>/dev/null", 8704);
+                    + ".json 2>/dev/null";
+            if (root) {
+                String sf = com.walter.claudewilson.model.TelemetryRingCodec.spoolPath(spec.id());
+                probeCmd = probeCmd + "; printf '\\n@@SPOOL\\n'; "
+                        + "if [ -f " + sf + " ]; then SZ=$(stat -c '%s' " + sf + " 2>/dev/null); "
+                        + "echo \"SZ=$SZ\"; [ -n \"$SZ\" ] && [ \"$SZ\" -gt " + spoolReqOffset
+                        + " ] && tail -c +" + (spoolReqOffset + 1L) + " " + sf
+                        + " 2>/dev/null | head -c 57344; else echo MISSING; fi";
+            }
+            if (root && !fast) {
+                probeCmd = probeCmd + "; printf '\\n@@STAT\\n'; "
+                        + statManifestScript(spec.packageName(), spaceUser);
+            }
+            String probe = RootShell.run(probeCmd, 81920);
             String localeOut = "";
             if (probe != null) {
-                int payloadMark = probe.indexOf("@@PAYLOAD\n");
-                String head = payloadMark >= 0 ? probe.substring(0, payloadMark) : probe;
+                int statMark = probe.indexOf("@@STAT\n");
+                String beforeStat = statMark >= 0 ? probe.substring(0, statMark) : probe;
+                if (statMark >= 0) {
+                    statManifestRaw = probe.substring(statMark + 7);
+                }
+                int spoolMark = beforeStat.indexOf("@@SPOOL\n");
+                String beforeSpool = spoolMark >= 0 ? beforeStat.substring(0, spoolMark) : beforeStat;
+                if (spoolMark >= 0) {
+                    spoolRaw = beforeStat.substring(spoolMark + 8);
+                }
+                int payloadMark = beforeSpool.indexOf("@@PAYLOAD\n");
+                String head = payloadMark >= 0 ? beforeSpool.substring(0, payloadMark) : beforeSpool;
                 if (payloadMark >= 0) {
-                    freshPayload = probe.substring(payloadMark + 10);
+                    freshPayload = beforeSpool.substring(payloadMark + 10);
                 }
                 for (String ln : head.split("\\n")) {
                     if (ln.startsWith("LOC=")) localeOut = ln.substring(4);
@@ -93,9 +125,25 @@ final class ChatGptRiskCollector {
             running = pidOut.matches("\\d+(\\s+\\d+)*");
         }
         if (root && ShellQuote.packageName(spec.packageName())) {
+            long currInstall = packageFirstInstallTime(context, spec.packageName());
+            long prevInstall = readAndUpdateInstallTime(context, spec.id(), spaceUser, currInstall);
+            if (prevInstall > 0L && currInstall > 0L && prevInstall != currInstall) {
+                LedgerIngestor.onTargetReinstalled(context, spec.id(), spaceUser);
+                invalidateCache();
+            } else if (spoolRaw != null) {
+                int drained = LedgerIngestor.ingestSpoolSection(
+                        context, spec.id(), spaceUser, spoolRaw, spoolReqOffset);
+                if (drained < 0) {
+                    new RootActions(context).ensureTelemetrySpool(spec, spaceUser);
+                }
+            }
+
             String key = spec.packageName() + ":" + spaceUser;
             long nowMs = android.os.SystemClock.elapsedRealtime();
             Map<String, String> raw = null;
+            boolean anyFileChanged = false;
+            boolean dbChanged = false;
+            boolean diagChanged = false;
             if (fast && key.equals(cachedRawKey) && cachedRaw != null
                     && (nowMs - cachedRawAt) < FAST_RAW_TTL_MS) {
                 raw = new LinkedHashMap<String, String>(cachedRaw);
@@ -103,26 +151,54 @@ final class ChatGptRiskCollector {
                     raw.put("payload", freshPayload);
                 }
             } else {
-                String dump = RootShell.run(script(spec.packageName(), spec.id(), spaceUser),
-                        196608, 25000L);
-                if (dump == null || dump.startsWith("exc:") || dump.startsWith("timeout:")
-                        || !dump.contains("@@device_uuid")) {
-                    Diag.warn("risk", "target file read failed for " + spec.packageName(), null);
-                } else {
-                    raw = sections(dump);
-                    cachedRawKey = key;
-                    cachedRaw = raw;
+                String manifestOut = statManifestRaw != null ? statManifestRaw
+                        : RootShell.run(statManifestScript(spec.packageName(), spaceUser), 8192, 5000L);
+                Map<String, String> currManifest =
+                        StagingDeltaState.parsePathStatManifest(manifestOut, spec.id());
+                boolean hasCache = key.equals(cachedRawKey) && cachedRaw != null
+                        && cachedManifest != null && !currManifest.isEmpty();
+                StagingDeltaState.DeltaResult delta = hasCache
+                        ? StagingDeltaState.diff(cachedManifest, currManifest, prevInstall, currInstall)
+                        : null;
+                if (hasCache && delta != null && !delta.anyChanged) {
+                    raw = new LinkedHashMap<String, String>(cachedRaw);
+                    if (freshPayload != null) {
+                        raw.put("payload", freshPayload);
+                    }
                     cachedRawAt = nowMs;
+                } else {
+                    String dump = RootShell.run(script(spec.packageName(), spec.id(), spaceUser),
+                            262144, 25000L);
+                    if (dump == null || dump.startsWith("exc:") || dump.startsWith("timeout:")
+                            || !dump.contains("@@device_uuid")) {
+                        Diag.warn("risk", "target file read failed for " + spec.packageName(), null);
+                    } else {
+                        raw = sections(dump);
+                        if (freshPayload != null) {
+                            raw.put("payload", freshPayload);
+                        }
+                        cachedRawKey = key;
+                        cachedRaw = raw;
+                        cachedManifest = currManifest.isEmpty() ? null : currManifest;
+                        cachedRawAt = nowMs;
+                        anyFileChanged = true;
+                        dbChanged = !hasCache || delta == null
+                                || StagingDeltaState.transportDbChanged(delta.changedSections);
+                        diagChanged = !hasCache || delta == null
+                                || StagingDeltaState.diagnosticArchiveChanged(delta.changedSections);
+                    }
                 }
             }
             if (raw != null) {
                 parse(raw, data);
-                applyTelemetry(context, spec, raw, data);
-                if (!fast) {
-                    LedgerIngestor.ingestCollectorData(context, spec.id(), spaceUser, data);
-                    LedgerIngestor.ingestDiagnosticArchive(context, spec.id(), spaceUser, raw);
+                applyTelemetry(context, spec, raw, data, anyFileChanged, dbChanged);
+                if (!fast && anyFileChanged) {
+                    LedgerIngestor.ingestCollectorData(context, spec.id(), spaceUser, data, false);
+                    if (diagChanged) {
+                        LedgerIngestor.ingestDiagnosticArchive(context, spec.id(), spaceUser, raw);
+                    }
                 }
-                BodyguardExitReader.harvest(context, spec, spaceUser, !fast);
+                BodyguardExitReader.harvest(context, spec, spaceUser, !fast && anyFileChanged);
                 put(data, "sim_carrier_id", carrierId(context));
                 hook = parseHook(raw.get("hookcheck"));
                 TargetViewPanel.legacyResidueDetected = !hook.isEmpty();
@@ -182,9 +258,7 @@ final class ChatGptRiskCollector {
         put(out, "datadog_anonymous", firstId(raw.get("datadog_anonymous")));
         String datadogRum = raw.get("datadog_rum");
         if (datadogRum != null) {
-            Matcher dd = Pattern.compile(
-                            "\"play_store_country\"\\s*:\\s*\"([A-Za-z]{2})\"")
-                    .matcher(datadogRum);
+            Matcher dd = PLAY_COUNTRY_PAT.matcher(datadogRum);
             if (dd.find()) {
                 put(out, "datadog_play_country", dd.group(1).toUpperCase(Locale.ROOT));
             }
@@ -224,8 +298,7 @@ final class ChatGptRiskCollector {
 
         String ray = raw.get("cf_ray");
         if (ray != null) {
-            Matcher matcher = Pattern.compile("cf_ray_id[^A-Za-z0-9-]*([A-Za-z0-9-]+)")
-                    .matcher(ray);
+            Matcher matcher = CF_RAY_ID_PAT.matcher(ray);
             if (matcher.find()) {
                 put(out, "cf_ray", matcher.group(1));
             }
@@ -326,15 +399,15 @@ final class ChatGptRiskCollector {
                         + "|\"apiEnvironment\"):\"[^\"]*\"' {} \\; 2>/dev/null | head -20");
         section(s, "sentry_breadcrumbs",
                 "F=$(ls \"$P\"/cache/sentry/*/.scope-cache/breadcrumbs.json 2>/dev/null | head -1); "
-                        + "[ -f \"$F\" ] && tr '\\000' ' ' < \"$F\" | head -c 32768");
+                        + "[ -f \"$F\" ] && tr '\\000' ' ' < \"$F\" | head -c 131072");
         section(s, "sentry_tags_full",
                 "F=$(ls \"$P\"/cache/sentry/*/.scope-cache/tags.json 2>/dev/null | head -1); "
-                        + "[ -f \"$F\" ] && head -c 6144 \"$F\"");
+                        + "[ -f \"$F\" ] && head -c 8192 \"$F\"");
         section(s, "sentry_envelopes",
                 "find \"$P/cache/sentry\" -maxdepth 3 -name '*.envelope' 2>/dev/null | wc -l");
         section(s, "datadog_view",
                 "F=$(ls \"$P\"/cache/datadog-*/last_view_event 2>/dev/null | head -1); "
-                        + "[ -f \"$F\" ] && tr '\\000' ' ' < \"$F\" | head -c 4096");
+                        + "[ -f \"$F\" ] && tr '\\000' ' ' < \"$F\" | head -c 65536");
         section(s, "chatgpt_resp_cache",
                 "M=$(find \"$P/files/sessions\" -maxdepth 5 -name '*_models_response.json' 2>/dev/null | head -1); "
                         + "[ -f \"$M\" ] && grep -a -o '\"slug\":\"[^\"]*\"' \"$M\" | head -40; "
@@ -430,17 +503,77 @@ final class ChatGptRiskCollector {
         return out.isEmpty() ? null : out;
     }
 
+    /** Single-process stat call (~22ms vs ~368ms for multi-fork subshells). */
+    private static String statManifestScript(String pkg, String user) {
+        StringBuilder s = new StringBuilder();
+        if ("0".equals(user)) {
+            s.append("P=/proc/1/root/data/data/").append(pkg)
+                    .append("; [ -d \"$P\" ] || P=/data/data/").append(pkg).append(";\n");
+        } else {
+            s.append("P=/proc/1/root/data/user/").append(user).append("/").append(pkg)
+                    .append("; [ -d \"$P\" ] || P=/data/user/").append(user).append("/")
+                    .append(pkg).append(";\n");
+        }
+        s.append("stat -c '%n|%Y:%s' ")
+                .append("\"$P/files/datastore/device_id.json\" ")
+                .append("\"$P/shared_prefs/analytics-android-oai.xml\" ")
+                .append("\"$P/files/INSTALLATION\" ")
+                .append("\"$P\"/no_backup/statsig_event_queue_*.db ")
+                .append("\"$P/databases/com.google.android.datatransport.events\" ")
+                .append("\"$P/databases/com.google.android.datatransport.events-wal\" ")
+                .append("\"$P/cache/cw-telemetry/events.jsonl\" ")
+                .append("\"$P\"/cache/sentry/*/.scope-cache/breadcrumbs.json ")
+                .append("\"$P\"/cache/sentry/*/.scope-cache/tags.json ")
+                .append("\"$P\"/cache/datadog-*/last_view_event ")
+                .append("\"$P/files/datastore/global_phone_country_codes.json\" ")
+                .append("\"$P/files/network/shared-cookies/global_cookie_storage.json\" ")
+                .append("\"$P/files/hookcheck.txt\" 2>/dev/null || true\n");
+        return s.toString();
+    }
+
+    private static long packageFirstInstallTime(Context context, String pkg) {
+        if (context == null || pkg == null) return 0L;
+        try {
+            PackageInfo info = context.getPackageManager().getPackageInfo(pkg, 0);
+            return info == null ? 0L : info.firstInstallTime;
+        } catch (Throwable ignored) {
+            return 0L;
+        }
+    }
+
+    private static long readAndUpdateInstallTime(Context context, String targetId,
+                                                 String userId, long curr) {
+        if (context == null || curr <= 0L) return 0L;
+        android.content.SharedPreferences p = context.getSharedPreferences("ledger_meta", 0);
+        String k = "install_ts." + targetId + "." + userId;
+        long prev = p.getLong(k, 0L);
+        if (prev != curr) {
+            p.edit().putLong(k, curr).apply();
+        }
+        return prev;
+    }
+
     /** Same persistent merge as Claude: the Firebase datatransport queue is not historical. */
     private static void applyTelemetry(Context context, TargetSpec spec,
-            Map<String, String> raw, Map<String, String> data) {
+            Map<String, String> raw, Map<String, String> data,
+            boolean anyFileChanged, boolean dbChanged) {
         String target = spec.id();
         String live = raw.get("firebase");
         boolean readable = live == null
                 || (!live.startsWith("exc:") && !live.startsWith("timeout:"));
-        Map<String, String> firebase = keyPrefix(live);
-        TelemetryStore.ingest(context, target, firebase, "datatransport");
-        TelemetryStore.ingestJournal(context, target, raw.get("journal"));
-        TelemetryStore.ingestDatabase(context, target, spec.packageName());
+        if (anyFileChanged) {
+            if (dbChanged) {
+                boolean dbOk = TelemetryStore.ingestDatabase(context, target, spec.packageName());
+                if (!dbOk) {
+                    Map<String, String> firebase = keyPrefix(live);
+                    TelemetryStore.ingest(context, target, firebase, "datatransport");
+                }
+            }
+            String journal = raw.get("journal");
+            if (journal != null && !journal.isEmpty()) {
+                TelemetryStore.ingestJournal(context, target, journal);
+            }
+        }
         Map<String, TelemetryStore.Entry> stored = TelemetryStore.read(context, target);
         fill(data, stored, "firebase_country", "country");
         fill(data, stored, "firebase_locale", "locale");
@@ -449,12 +582,14 @@ final class ChatGptRiskCollector {
         fill(data, stored, "firebase_fingerprint", "fingerprint");
         data.put("firebase_readable", readable ? "1" : "0");
 
-        Map<String, String> extra = new LinkedHashMap<String, String>();
-        Map<String, String> hook = parseHook(raw.get("hookcheck"));
-        for (Map.Entry<String, String> item : hook.entrySet()) {
-            extra.put("hook." + item.getKey(), item.getValue());
+        if (anyFileChanged) {
+            Map<String, String> extra = new LinkedHashMap<String, String>();
+            Map<String, String> hook = parseHook(raw.get("hookcheck"));
+            for (Map.Entry<String, String> item : hook.entrySet()) {
+                extra.put("hook." + item.getKey(), item.getValue());
+            }
+            TelemetryStore.ingest(context, target, extra, "snapshot");
         }
-        TelemetryStore.ingest(context, target, extra, "snapshot");
     }
 
     private static void fill(Map<String, String> data,

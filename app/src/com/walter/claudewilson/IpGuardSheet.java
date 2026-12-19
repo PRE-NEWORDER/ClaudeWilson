@@ -90,7 +90,7 @@ final class IpGuardSheet {
 
         String isoUp = IpGuardPolicy.normalizeIso(expectedIso);
         String targetText = isoUp.isEmpty()
-                ? Lang.t("未选地区", "No region", "地域未選択")
+                ? Lang.t("原机态 · 待机", "Native · Standby", "純正・待機")
                 : Lang.t("目标 ", "Target ", "対象 ") + regionDisplay(isoUp);
         TextView targetPill = pill(ctx, targetText, 10.5f,
                 isoUp.isEmpty() ? DIM : GREEN,

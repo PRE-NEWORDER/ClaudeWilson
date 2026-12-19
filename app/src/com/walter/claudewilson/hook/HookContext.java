@@ -23,6 +23,8 @@ final class HookContext {
             Build.VERSION.CODENAME != null ? Build.VERSION.CODENAME : "REL";
     static final String HOST_RELEASE_OR_CODENAME =
             "REL".equals(HOST_CODENAME) ? HOST_RELEASE : HOST_CODENAME;
+    static final String HOST_MODEL = Build.MODEL != null ? Build.MODEL : "";
+    static final String HOST_DEVICE = Build.DEVICE != null ? Build.DEVICE : "";
 
     private HookContext() {
     }
@@ -30,6 +32,21 @@ final class HookContext {
     /** Ensure class initialization snapshots host Build.VERSION before BuildHooks mutates fields. */
     static void init() {
         // Accessing any static member triggers <clinit>; method exists for explicit ordering.
+    }
+
+    /**
+     * True only when the active persona explicitly spoofs a different device model/codename than
+     * the real host hardware (comparing against the pre-hook snapshot captured before BuildHooks).
+     */
+    static boolean isModelSpoofed(HookConfig config) {
+        if (config == null || config.build == null || config.build.isEmpty()) {
+            return false;
+        }
+        String model = config.build.get("MODEL");
+        String device = config.build.get("DEVICE");
+        boolean modelDiff = model != null && !model.isEmpty() && !model.equals(HOST_MODEL);
+        boolean deviceDiff = device != null && !device.isEmpty() && !device.equals(HOST_DEVICE);
+        return modelDiff || deviceDiff;
     }
 
     private static int readHostSdkIntFull() {

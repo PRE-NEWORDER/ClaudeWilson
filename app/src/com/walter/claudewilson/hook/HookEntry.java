@@ -24,6 +24,7 @@ public final class HookEntry implements IXposedHookLoadPackage {
             SystemLocationHooks.install(param.classLoader);
             SystemBodyguardHooks.install(param.classLoader);
             SystemAppVisHooks.install(param.classLoader);
+            SystemUpdateLockHooks.install(param.classLoader);
             return;
         }
         TargetSpec spec = TargetRegistry.byPackage(param.packageName);
@@ -52,9 +53,7 @@ public final class HookEntry implements IXposedHookLoadPackage {
             TelephonyHooks.install(param.classLoader, config);
             IdentityHooks.install(param.classLoader, config, param.packageName);
             LocationHooks.install(param.classLoader, config);
-            if (config.debugTelemetry) {
-                TelemetryHooks.install(param.classLoader);
-            }
+            TelemetryHooks.install(param.classLoader, spec.id(), config.debugTelemetry);
             WifiHooks.install(param.classLoader, config);
             BleHooks.install(param.classLoader, config);
             SensorHooks.install(param.classLoader, config);

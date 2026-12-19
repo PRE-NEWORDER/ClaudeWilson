@@ -799,6 +799,30 @@ final class PersonaState {
         store.putAll(values);
     }
 
+    /**
+     * Rotates the active space's spoofed ANDROID_ID to a fresh random 16-hex value so account
+     * switches / local identity resets mint distinct ANDROID_ID, AdvertisingId, and AppSetId.
+     */
+    String rotateAndroidId(String user) {
+        if (user == null || user.isEmpty()) {
+            user = "0";
+        }
+        String prev = store.get(AID + user, "");
+        SecureRandom rng = new SecureRandom();
+        String next = prev;
+        for (int tries = 0; tries < 8 && next.equalsIgnoreCase(prev); tries++) {
+            byte[] buf = new byte[8];
+            rng.nextBytes(buf);
+            StringBuilder sb = new StringBuilder(16);
+            for (byte b : buf) {
+                sb.append(String.format(java.util.Locale.US, "%02x", b & 0xFF));
+            }
+            next = sb.toString();
+        }
+        putAid(user, next);
+        return next;
+    }
+
     /*
      * Overrides are opt-in. A stored value alone does not mean the user asked for a target: earlier
      * builds wrote one whenever a row was touched, and those leftovers kept reappearing as an
@@ -826,6 +850,7 @@ final class PersonaState {
         store.remove(DEVICE_OVERRIDE + user);
         store.remove(DEVICE_HOOK_ONLY + user);
         store.remove(CUSTOM_DEVICE + user);
+        store.remove(DEVICE + user);
     }
 
     /** Custom 14-field device row for this space, or null when the catalog/self row is used. */

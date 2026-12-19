@@ -171,7 +171,14 @@ final class Dashboard extends UiSection {
         network = new NetworkPanel(this, root, () -> regionIdx >= 0
                 ? Regions.ALL.get(regionIdx).iso.toUpperCase(Locale.ROOT) : null);
         dataClean = new DataCleanPanel(this, root,
-                () -> regionIdx >= 0 && Targets.current().hooksEnabled(), this::rescan);
+                () -> regionIdx >= 0 && Targets.current().hooksEnabled(),
+                () -> {
+                    if (personaPanel != null) {
+                        personaPanel.rotateIdentityForAccountSwitch(this::rescan);
+                    } else {
+                        rescan();
+                    }
+                });
         personaPanel = new PersonaPanel(this, this::render, this::uid,
                 () -> playCountry, () -> applyLog, () -> riskModel);
         personaPanel.setWorkbenchActions(new PersonaPanel.WorkbenchActions() {
@@ -595,7 +602,9 @@ final class Dashboard extends UiSection {
                         playCountry != null && !playCountry.startsWith("err") ? playCountry : "",
                         guardBlocksNoPersona,
                         personaPanel != null ? personaPanel.nativeSimIso() : "",
-                        personaPanel != null ? personaPanel.nativeRestrictedEnv() : "");
+                        personaPanel != null ? personaPanel.nativeRestrictedEnv() : "",
+                        personaPanel != null && personaPanel.domesticHostUnspoofed(),
+                        personaPanel != null ? personaPanel.hostModelLabel() : "");
         com.walter.claudewilson.model.PreflightVerdict verdict =
                 com.walter.claudewilson.model.PreflightVerdict.evaluate(input);
 
@@ -623,6 +632,10 @@ final class Dashboard extends UiSection {
 
             @Override public void probeNetwork() {
                 if (network != null) network.autoProbe();
+            }
+
+            @Override public void spoofDevice() {
+                if (personaPanel != null) personaPanel.openDeviceSheet();
             }
         }).render(verdict, target.displayName(), regionLabel, applyBusy);
     }
@@ -698,9 +711,6 @@ final class Dashboard extends UiSection {
             return false;
         }
         String isoUp = com.walter.claudewilson.model.IpGuardPolicy.normalizeIso(activeIso);
-        if (isoUp.isEmpty()) {
-            return false;
-        }
         String effectiveCause = BodyguardStore.lockReason(Dashboard.this, target.id());
         if (effectiveCause.isEmpty()) {
             List<LedgerDb.Incident> history =
@@ -713,16 +723,22 @@ final class Dashboard extends UiSection {
                 }
             }
         }
-        boolean lockResolved = "config:missing".equals(effectiveCause)
-                || "config:corrupt".equals(effectiveCause)
-                || effectiveCause.isEmpty()
-                || isoUp.equalsIgnoreCase(
-                        com.walter.claudewilson.model.IpGuardPolicy
-                                .parseTargetIsoFromSignal(effectiveCause));
+        boolean lockResolved = com.walter.claudewilson.model.IpGuardPolicy
+                .isStaleLockResolved(isoUp, effectiveCause);
         if (lockResolved) {
             BodyguardStore.setLocked(Dashboard.this, target.id(), false);
             if (RootShell.rootReady()) {
-                new RootActions(Dashboard.this).syncBodyguardLock(target, false);
+                RootActions ra = new RootActions(Dashboard.this);
+                ra.syncBodyguardLock(target, false);
+                if (isoUp.isEmpty()) {
+                    ra.syncIpGuardDaemon(
+                            target,
+                            com.walter.claudewilson.model.BodyguardPolicy.MODE_OFF,
+                            BodyguardStore.ipGuardConfig(Dashboard.this, user),
+                            "",
+                            com.walter.claudewilson.platform.TablesLoader.load(
+                                    getApplicationContext()));
+                }
             }
             return true;
         }
@@ -1066,6 +1082,14 @@ final class Dashboard extends UiSection {
                     }
                 }, "bg-verify-unlock").start();
             }
+
+            @Override public void onTargetVersionChanged(boolean cleanReinstall) {
+                if (cleanReinstall && personaPanel != null) {
+                    personaPanel.rotateIdentityForAccountSwitch(() -> startScan(false));
+                } else {
+                    startScan(false);
+                }
+            }
         }).render(riskModel);
     }
 
@@ -1160,7 +1184,12 @@ final class Dashboard extends UiSection {
                         Audit.record(screen, "identity-reset", result);
                         if (result.startsWith("ok")) {
                             screen.riskModel = null;
-                            screen.startScan(false);
+                            if (screen.personaPanel != null) {
+                                screen.personaPanel.rotateIdentityForAccountSwitch(
+                                        () -> screen.startScan(false));
+                            } else {
+                                screen.startScan(false);
+                            }
                         }
                     });
                 }, "identity-reset").start());
@@ -1450,9 +1479,34 @@ final class Dashboard extends UiSection {
             dialog.dismiss();
         });
 
+        TextView verGuardBtn = txt(Lang.t("版本锁定 / 回退", "Lock / Rollback", "固定 / 復元"),
+                11, GREEN);
+        verGuardBtn.setGravity(Gravity.CENTER);
+        verGuardBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        GradientDrawable vgBg = new GradientDrawable();
+        vgBg.setColor(0x1634D399);
+        vgBg.setCornerRadius(dp(this, 22));
+        vgBg.setStroke(dp(this, 1), 0x5934D399);
+        verGuardBtn.setBackground(vgBg);
+        verGuardBtn.setPadding(0, dp(this, 9), 0, dp(this, 9));
+        LinearLayout.LayoutParams vglp = new LinearLayout.LayoutParams(-1, -2);
+        vglp.topMargin = dp(this, 10);
+        verGuardBtn.setLayoutParams(vglp);
+        verGuardBtn.setOnClickListener(v -> {
+            dialog.dismiss();
+            VersionGuardSheet.show(Dashboard.this, spec, state, cleanReinstall -> {
+                if (cleanReinstall && personaPanel != null) {
+                    personaPanel.rotateIdentityForAccountSwitch(() -> startScan(false));
+                } else {
+                    startScan(false);
+                }
+            });
+        });
+
         buttons.addView(close);
         buttons.addView(copy);
         box.addView(buttons);
+        box.addView(verGuardBtn);
 
         dialog.setContentView(box);
         android.view.Window window = dialog.getWindow();
@@ -2547,6 +2601,30 @@ final class Dashboard extends UiSection {
         Audit.record(this, "revert", "u" + userId + " -> " + (result.ok ? "ok" : "failed")
                 + (result.aidRestored ? " aid" : "")
                 + " " + com.walter.claudewilson.model.ShellQuote.suRcTag(result.output));
+        // Always tear down simulated-region IP Guard & IP-flip locks when reverting to native mode,
+        // even if baseline readback reported PARTIAL, so stale region-drift banners never linger.
+        final TargetSpec revTarget = Targets.current();
+        if (BodyguardStore.isLocked(this, revTarget.id())) {
+            String revReason = BodyguardStore.lockReason(this, revTarget.id());
+            if (revReason.isEmpty()
+                    || com.walter.claudewilson.model.IpGuardPolicy.isIpFlipSignal(revReason)) {
+                BodyguardStore.setLocked(this, revTarget.id(), false);
+            }
+        }
+        if (RootShell.rootReady()) {
+            RootActions ra = new RootActions(this);
+            ra.syncIpv6Enforcement(true);
+            ra.syncBodyguardLock(revTarget, BodyguardStore.isLocked(this, revTarget.id()));
+            RootShell.run("rm -f " + com.walter.claudewilson.model.IpGuardPolicy
+                    .lastTargetIpPath(revTarget.id()) + " 2>/dev/null || true", 32);
+            ra.syncIpGuardDaemon(
+                    revTarget,
+                    com.walter.claudewilson.model.BodyguardPolicy.MODE_OFF,
+                    BodyguardStore.ipGuardConfig(this, userId),
+                    "",
+                    com.walter.claudewilson.platform.TablesLoader.load(
+                            getApplicationContext()));
+        }
         if (result.ok) {
             applyZone = null; applyLocale = null;
             regionApplied = false;
@@ -2554,26 +2632,6 @@ final class Dashboard extends UiSection {
             // injection layer can move must stop reporting themselves as ticked.
             new PersonaState(this).clearInjected(userId);
             if (personaPanel != null) personaPanel.clearPublishedConfig();
-            final TargetSpec revTarget = Targets.current();
-            if (BodyguardStore.isLocked(this, revTarget.id())
-                    && com.walter.claudewilson.model.IpGuardPolicy.isIpFlipSignal(
-                            BodyguardStore.lockReason(this, revTarget.id()))) {
-                BodyguardStore.setLocked(this, revTarget.id(), false);
-            }
-            if (RootShell.rootReady()) {
-                RootActions ra = new RootActions(this);
-                ra.syncIpv6Enforcement(true);
-                ra.syncBodyguardLock(revTarget, BodyguardStore.isLocked(this, revTarget.id()));
-                RootShell.run("rm -f " + com.walter.claudewilson.model.IpGuardPolicy
-                        .lastTargetIpPath(revTarget.id()) + " 2>/dev/null || true", 32);
-                ra.syncIpGuardDaemon(
-                        revTarget,
-                        com.walter.claudewilson.model.BodyguardPolicy.MODE_OFF,
-                        BodyguardStore.ipGuardConfig(this, userId),
-                        "",
-                        com.walter.claudewilson.platform.TablesLoader.load(
-                                getApplicationContext()));
-            }
             String backup = applyPrefs().getString("auto_backup", null);
             if (backup != null && RootShell.rootReady()) {
                 String restored = new TargetDataEdit().restorePath(this, Targets.current(),

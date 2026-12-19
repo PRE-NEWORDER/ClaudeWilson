@@ -31,6 +31,7 @@ final class TargetIdentityReset {
         if (!DataClean.ok(out)) {
             return "failed: clear incomplete";
         }
+        LedgerIngestor.clearAll(context, target.id(), Dashboard.activeUserId());
         return "ok";
     }
 }

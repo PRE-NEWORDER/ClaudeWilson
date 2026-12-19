@@ -325,7 +325,7 @@ KernelSU 默认不弹窗。到 KernelSU → 超级用户里搜索 `ClaudeWilson`
 
 ## 隐私与边界
 
-- 本应用**没有 `INTERNET` 权限**；只有你点 `scan` 时，才通过 shell 侧访问 ipinfo / ip-api / ipify / Google STUN 等端点。
+- 本应用**没有 `INTERNET` 权限**；只有你点 `检测` 或开启 IP 保镖时，才通过 shell 侧访问目标域名 `/cdn-cgi/trace`（如 `claude.ai` / `chatgpt.com`）与 `ip.net.coffee` / `ipinfo` / `ip-api` / Google STUN 等端点。
 - 诊断结果只在本机显示，写入本应用私有目录和 `/data/local/tmp/claudewilson/`；不上传账号、设备标识或人设数据。
 - 目标诊断不读 token、cookie 内容、账号或文件正文；敏感项在 UI/日志中 masked。
 - 定位模拟只在目标进程里构造假坐标，**不读取本机真实定位**；关闭模拟后目标恢复读取系统定位。

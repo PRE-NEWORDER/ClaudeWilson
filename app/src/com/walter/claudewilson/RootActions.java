@@ -122,8 +122,36 @@ final class RootActions {
         }
         String enriched = enrichDynamicEnvironment(json);
         String out = writeConfig(target.configPath(), enriched);
+        ensureTelemetrySpool(target, Dashboard.activeUserId());
         cleanupLegacyTargetFiles(target);
         return out;
+    }
+
+    /**
+     * Provisions the zero-reboot, zero-target-residue SELinux-matched telemetry spool at
+     * {@code /data/local/tmp/claudewilson/telem/<target>.log} owned 0600 by the target UID with
+     * the target's exact {@code app_data_file} MCS label. Works immediately on temporary root.
+     */
+    void ensureTelemetrySpool(TargetSpec target, String userId) {
+        if (target == null || !ShellQuote.packageName(target.packageName())
+                || !RootShell.rootReady()) {
+            return;
+        }
+        String u = (userId != null && ShellQuote.numeric(userId)) ? userId : "0";
+        String pkg = target.packageName();
+        String spool = com.walter.claudewilson.model.TelemetryRingCodec.spoolPath(target.id());
+        String dir = com.walter.claudewilson.model.TelemetryRingCodec.SPOOL_DIR;
+        String script = RootScript.ensureTelemetrySpool(CONFIG_DIR, dir, spool, u, pkg);
+        RootShell.run(script, 256, 3000L);
+    }
+
+    /** Truncates the telemetry spool file in place (preserving UID/SELinux label). */
+    void truncateTelemetrySpool(TargetSpec target) {
+        if (target == null || !RootShell.rootReady()) {
+            return;
+        }
+        String spool = com.walter.claudewilson.model.TelemetryRingCodec.spoolPath(target.id());
+        RootShell.run("[ -f " + spool + " ] && : > " + spool + " 2>/dev/null || true", 128, 2000L);
     }
 
     /**
@@ -256,12 +284,16 @@ final class RootActions {
             return;
         }
         String pkg = target.packageName();
-        String script = "rm -rf /data/data/" + pkg + "/cache/cw-telemetry "
-                + "/data/data/" + pkg + "/files/hookcheck.txt "
-                + "/data/data/" + pkg + "/files/hookcheck.*.txt "
-                + "/storage/emulated/*/Android/data/" + pkg + "/files/cw-hookcheck.txt "
-                + "/storage/emulated/*/Android/data/" + pkg + "/files/cw-hookcheck.*.txt "
-                + "2>/dev/null || true";
+        String script = "for R in /proc/1/root \"\"; do "
+                + "rm -rf $R/data/data/" + pkg + "/cache/cw-telemetry "
+                + "$R/data/data/" + pkg + "/files/hookcheck.txt "
+                + "$R/data/data/" + pkg + "/files/hookcheck.*.txt "
+                + "$R/data/user/*/" + pkg + "/cache/cw-telemetry "
+                + "$R/data/user/*/" + pkg + "/files/hookcheck.txt "
+                + "$R/data/user/*/" + pkg + "/files/hookcheck.*.txt "
+                + "$R/storage/emulated/*/Android/data/" + pkg + "/files/cw-hookcheck.txt "
+                + "$R/storage/emulated/*/Android/data/" + pkg + "/files/cw-hookcheck.*.txt "
+                + "2>/dev/null || true; done";
         RootShell.run(script, 64);
     }
 
@@ -446,8 +478,9 @@ final class RootActions {
             return new IpVerifyResult(true, true, "", "", "");
         }
         String selfPkg = context.getPackageName();
+        String targetId = target != null ? target.id() : "";
         String out = RootShell.run(
-                com.walter.claudewilson.model.IpGuardPolicy.shellQuickCheckCommand(selfPkg),
+                com.walter.claudewilson.model.IpGuardPolicy.shellQuickCheckCommand(selfPkg, targetId),
                 512, 8000L);
         boolean vpnUp = out != null && (out.contains("vpn=1") || out.contains("tproxy=1"));
         String liveIp = "";
@@ -477,6 +510,120 @@ final class RootActions {
                         com.walter.claudewilson.model.BodyguardPolicy.MODE_BLOCK_KILL,
                         cfg, expectedIso, liveIso, requireProxy, vpnUp, "", restricted);
         return new IpVerifyResult(!v.isKill(), vpnUp, liveIp, liveIso, v.kind);
+    }
+
+    /**
+     * Immediately reconciles a fresh NetworkPanel probe against Bodyguard IP Guard so tapping
+     * Scan (or returning to the app) pre-arm locks on violation or auto-unlocks on recovery
+     * without waiting for the 60s daemon poll.
+     */
+    boolean reconcileNetworkProbe(TargetSpec target, String userId, String expectedIso,
+                                  NetworkAssessment.Result net,
+                                  com.walter.claudewilson.model.Tables tables) {
+        if (target == null || net == null || !RootShell.rootReady()
+                || !ShellQuote.packageName(target.packageName())) {
+            return false;
+        }
+        String mode = BodyguardStore.mode(context, userId);
+        com.walter.claudewilson.model.IpGuardPolicy.Config cfg =
+                BodyguardStore.ipGuardConfig(context, userId);
+        String exp = com.walter.claudewilson.model.IpGuardPolicy.normalizeIso(expectedIso);
+        if (com.walter.claudewilson.model.BodyguardPolicy.MODE_OFF.equals(mode)
+                || !cfg.anyEnabled() || exp.isEmpty()) {
+            return false;
+        }
+        java.io.File lockFile = new java.io.File(
+                com.walter.claudewilson.model.IpGuardPolicy.LOCK_DIR, target.id() + ".lock");
+        java.io.File reasonFile = new java.io.File(
+                com.walter.claudewilson.model.IpGuardPolicy.lockReasonPath(target.id()));
+        boolean isLocked = lockFile.isFile() || BodyguardStore.isLocked(context, target.id());
+        String diskReason = readTinyText(reasonFile);
+        if (diskReason.isEmpty()) {
+            diskReason = BodyguardStore.lockReason(context, target.id());
+        }
+        boolean isIpLocked = isLocked && (diskReason.isEmpty()
+                || com.walter.claudewilson.model.IpGuardPolicy.isIpFlipSignal(diskReason));
+        String[] pinned = readLastTargetIp(target);
+        boolean expectProxy = readExpectProxyFromConf();
+        boolean proxyUp = (net.vpn != null && !net.vpn.isEmpty())
+                || net.tproxyDetected
+                || net.routeState == 1;
+        java.util.Set<String> restricted = new java.util.LinkedHashSet<String>();
+        if (tables != null) {
+            for (String iso : tables.restrictedRegions().keySet()) {
+                if (com.walter.claudewilson.model.SimPolicy.isRestrictedIso(tables, iso, target.id())) {
+                    restricted.add(iso.toUpperCase(java.util.Locale.ROOT));
+                }
+            }
+        }
+        com.walter.claudewilson.model.IpGuardPolicy.ProbeSync sync =
+                com.walter.claudewilson.model.IpGuardPolicy.reconcileProbe(
+                        mode, cfg, exp, pinned[0], pinned[1],
+                        isLocked, isIpLocked, net.egIp, net.egCc,
+                        expectProxy, proxyUp, restricted);
+        if (sync.action == com.walter.claudewilson.model.IpGuardPolicy.SYNC_NONE) {
+            return false;
+        }
+        if (sync.action == com.walter.claudewilson.model.IpGuardPolicy.SYNC_ROLL_BASELINE) {
+            updateLastTargetIp(target, net.egIp, net.egCc);
+            return false;
+        }
+        if (sync.action == com.walter.claudewilson.model.IpGuardPolicy.SYNC_UNLOCK) {
+            if (sync.rollBaseline) {
+                updateLastTargetIp(target, net.egIp, net.egCc);
+            }
+            syncBodyguardLock(target, false);
+            BodyguardStore.setLocked(context, target.id(), false);
+            return true;
+        }
+        String actionTok = sync.action == com.walter.claudewilson.model.IpGuardPolicy.SYNC_LOCK
+                ? "KILLED" : "OBSERVED";
+        long nowMs = System.currentTimeMillis();
+        String evPath = com.walter.claudewilson.model.IpGuardPolicy.netEventPath(target.id());
+        String sig = sync.signalKey == null ? "" : sync.signalKey.replace('\n', ' ').replace('\r', ' ');
+        String line = nowMs + "\tCWBG1|" + actionTok + "|"
+                + com.walter.claudewilson.model.BodyguardPolicy.GATE_IP_FLIP
+                + "|" + sig + "|net_probe|0";
+        String dir = com.walter.claudewilson.model.IpGuardPolicy.LOCK_DIR;
+        StringBuilder cmd = new StringBuilder();
+        cmd.append("mkdir -p ").append(dir).append(" && chmod 755 ").append(dir)
+                .append(" && printf '%s\\n' ").append(ShellQuote.quote(line))
+                .append(" >> ").append(ShellQuote.quote(evPath))
+                .append(" && chmod 644 ").append(ShellQuote.quote(evPath));
+        if (sync.action == com.walter.claudewilson.model.IpGuardPolicy.SYNC_LOCK) {
+            String reasonPath = com.walter.claudewilson.model.IpGuardPolicy.lockReasonPath(target.id());
+            cmd.append(" && printf '%s' ").append(ShellQuote.quote(sig))
+                    .append(" > ").append(ShellQuote.quote(reasonPath))
+                    .append(" && chmod 644 ").append(ShellQuote.quote(reasonPath));
+        }
+        RootShell.run(cmd.toString(), 64);
+        if (sync.action == com.walter.claudewilson.model.IpGuardPolicy.SYNC_LOCK) {
+            syncBodyguardLock(target, true);
+            BodyguardStore.setLocked(context, target.id(), true);
+            BodyguardStore.setLockReason(context, target.id(), sig);
+        } else if (sync.rollBaseline) {
+            updateLastTargetIp(target, net.egIp, net.egCc);
+        }
+        return true;
+    }
+
+    private static boolean readExpectProxyFromConf() {
+        String txt = readTinyText(new java.io.File(
+                com.walter.claudewilson.model.IpGuardPolicy.CONF_PATH));
+        return txt.contains("EXPECT_PROXY=1");
+    }
+
+    private static String readTinyText(java.io.File f) {
+        if (f == null || !f.isFile() || !f.canRead()) {
+            return "";
+        }
+        try (java.io.FileInputStream in = new java.io.FileInputStream(f)) {
+            byte[] buf = new byte[1024];
+            int n = in.read(buf);
+            return n > 0 ? new String(buf, 0, n, java.nio.charset.StandardCharsets.UTF_8).trim() : "";
+        } catch (Throwable ignored) {
+            return "";
+        }
     }
 
     /**

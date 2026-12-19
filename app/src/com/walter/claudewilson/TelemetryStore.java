@@ -11,19 +11,25 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * Append-only observation store for values that disappear from the target's own queue.
+ * High-speed observation store with in-memory mirror, incremental SQLite {@code _id} watermark,
+ * and complete wipe support.
  *
- * <p>datatransport deletes an event after a successful upload, so reading only the live queue
- * cannot answer "what did the target last report". This store keeps the latest value plus first
- * and last seen timestamps. The target-process journal is ingested through {@link #ingestJournal}.
+ * <p>Captures ALL queued datatransport events since the last watermark (never just {@code MAX(_id)})
+ * with real event timestamps, eliminates redundant per-scan {@code fsync()} stalls, and clears
+ * cleanly on ledger wipe, data clean, or target reinstall so stale leaks never resurrect.
  */
 final class TelemetryStore {
     private static final String DIR = "telemetry";
     private static final String VERSION = "1";
+    private static final long MIN_TOUCH_PERSIST_MS = 60000L;
+
     private static final java.util.Set<String> TRANSPORT_KEYS = new java.util.HashSet<>(
             java.util.Arrays.asList("country", "locale", "mcc_mnc", "tz-offset",
                     "fingerprint", "net-type", "mobile-subtype", "os-build",
@@ -34,6 +40,11 @@ final class TelemetryStore {
                     "pid", "telemetry", "location", "location_served", "location_last",
                     "wifi", "wifi_scan", "wifi_connection", "ble", "ble_scan", "ble_bonded",
                     "sensors", "sensor_events", "webview"));
+
+    private static final ConcurrentHashMap<String, Map<String, Entry>> MEM_CACHE =
+            new ConcurrentHashMap<String, Map<String, Entry>>();
+    private static final ConcurrentHashMap<String, Long> LAST_EVENT_ID =
+            new ConcurrentHashMap<String, Long>();
 
     static final class Entry {
         final String value;
@@ -54,58 +65,121 @@ final class TelemetryStore {
     private TelemetryStore() {
     }
 
+    /** Completely clears all persisted and in-memory telemetry caches for {@code target}. */
+    static synchronized void clear(Context context, String target) {
+        if (target == null || target.isEmpty()) {
+            return;
+        }
+        String key = safe(target);
+        MEM_CACHE.remove(key);
+        LAST_EVENT_ID.remove(key);
+        if (context == null) {
+            return;
+        }
+        File d = dir(context, target);
+        deleteQuiet(new File(d, "latest.json"));
+        deleteQuiet(new File(d, "latest.json.tmp"));
+        deleteQuiet(new File(d, "history.jsonl"));
+        deleteQuiet(new File(d, "unseen_keys.json"));
+        deleteQuiet(new File(d, "unseen_keys.json.tmp"));
+    }
+
+    private static void deleteQuiet(File f) {
+        try {
+            if (f != null && f.exists()) {
+                f.delete();
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
     /**
-     * Reliable P0 path: copy the target database and its WAL into the control app's cache with
-     * root, then query it read-only. This does not depend on {@code strings} output or on a hook
-     * being installed, and it still sees a row before the target uploads and deletes it.
+     * Reads ALL queued rows from the target's datatransport SQLite DB with incremental {@code _id}
+     * watermarking (capturing every event since the previous scan, with real event timestamps).
      */
-    static synchronized void ingestDatabase(Context context, String target, String pkg) {
+    static synchronized boolean ingestDatabase(Context context, String target, String pkg) {
         if (context == null || target == null || pkg == null
                 || !com.walter.claudewilson.model.ShellQuote.packageName(pkg)) {
-            return;
+            return false;
         }
         File dir = new File(context.getCacheDir(), "cw-db");
         if (!dir.isDirectory() && !dir.mkdirs()) {
-            return;
+            return false;
         }
         File db = new File(dir, "transport.db");
         File wal = new File(dir, "transport.db-wal");
         File shm = new File(dir, "transport.db-shm");
-        String base = "/data/data/" + pkg + "/databases/com.google.android.datatransport.events";
-        String cmd = "cp -f " + base + " " + db.getAbsolutePath()
-                + " 2>/dev/null; cp -f " + base + "-wal " + wal.getAbsolutePath()
-                + " 2>/dev/null; cp -f " + base + "-shm " + shm.getAbsolutePath()
-                + " 2>/dev/null; chmod 644 " + db.getAbsolutePath() + " 2>/dev/null; true";
-        String out = RootShell.run(cmd, 1024);
+        String rel = "/data/data/" + pkg + "/databases/com.google.android.datatransport.events";
+        String cmd = "B=\"/proc/1/root" + rel + "\"; [ -f \"$B\" ] || B=\"" + rel + "\"; "
+                + "cp -f \"$B\" " + db.getAbsolutePath() + " 2>/dev/null; "
+                + "cp -f \"$B-wal\" " + wal.getAbsolutePath() + " 2>/dev/null; "
+                + "cp -f \"$B-shm\" " + shm.getAbsolutePath() + " 2>/dev/null; "
+                + "chmod 644 " + db.getAbsolutePath() + " " + wal.getAbsolutePath() + " "
+                + shm.getAbsolutePath() + " 2>/dev/null; true";
+        RootShell.run(cmd, 1024);
         if (!db.isFile()) {
-            return;
+            return false;
         }
-        Map<String, String> fields = new LinkedHashMap<>();
-        java.util.Set<String> unseen = new java.util.LinkedHashSet<>();
+        Map<String, String> latestFields = new LinkedHashMap<String, String>();
+        List<LedgerDb.ObsEntry> ledgerBatch = new ArrayList<LedgerDb.ObsEntry>();
+        java.util.Set<String> unseen = new java.util.LinkedHashSet<String>();
+        String tKey = safe(target);
+        Long prevIdObj = LAST_EVENT_ID.get(tKey);
+        long prevId = prevIdObj == null ? 0L : prevIdObj.longValue();
+        long maxSeenId = prevId;
+        boolean sqlQueried = false;
         SQLiteDatabase database = null;
         Cursor cursor = null;
         try {
             database = SQLiteDatabase.openDatabase(db.getAbsolutePath(), null,
                     SQLiteDatabase.OPEN_READONLY);
+            // Detect DB recreation / reset (e.g. after reinstall or clear) where MAX(_id) dropped.
+            Cursor maxC = database.rawQuery("SELECT MAX(_id) FROM events", null);
+            try {
+                if (maxC.moveToFirst() && !maxC.isNull(0)) {
+                    long curMax = maxC.getLong(0);
+                    if (curMax < prevId) {
+                        prevId = 0L;
+                    }
+                    maxSeenId = curMax;
+                }
+            } finally {
+                maxC.close();
+            }
             cursor = database.rawQuery(
-                    "SELECT m.name, m.value FROM event_metadata m "
+                    "SELECT e._id, e.timestamp_ms, m.name, m.value FROM event_metadata m "
                             + "JOIN events e ON e._id = m.event_id "
-                            + "WHERE e._id = (SELECT MAX(_id) FROM events)", null);
+                            + "WHERE e._id > ? ORDER BY e._id ASC",
+                    new String[]{String.valueOf(prevId)});
+            long fallbackNow = System.currentTimeMillis();
             while (cursor.moveToNext()) {
-                String name = cursor.isNull(0) ? null : cursor.getString(0);
-                String value = cursor.isNull(1) ? null : cursor.getString(1);
+                long eid = cursor.getLong(0);
+                if (eid > maxSeenId) maxSeenId = eid;
+                long ts = cursor.isNull(1) ? fallbackNow : cursor.getLong(1);
+                if (ts <= 0L) ts = fallbackNow;
+                String name = cursor.isNull(2) ? null : cursor.getString(2);
+                String value = cursor.isNull(3) ? null : cursor.getString(3);
                 String norm = normalize(name);
                 if (norm == null || norm.isEmpty()) {
                     continue;
                 }
                 if (allowed(norm)) {
-                    if (value != null) {
-                        fields.put(norm, value);
+                    if (value != null && !value.trim().isEmpty()) {
+                        String trimmed = value.trim();
+                        latestFields.put(norm, trimmed);
+                        String canon = LedgerIngestor.canonicalTelemetryKey(norm);
+                        if (canon != null) {
+                            ledgerBatch.add(new LedgerDb.ObsEntry(canon, trimmed, "Firelog", ts));
+                        }
                     }
                 } else if (validUnseenKey(norm)) {
                     unseen.add(norm);
                 }
             }
+            if (maxSeenId > 0L) {
+                LAST_EVENT_ID.put(tKey, Long.valueOf(maxSeenId));
+            }
+            sqlQueried = true;
         } catch (Throwable ignored) {
         } finally {
             if (cursor != null) {
@@ -115,18 +189,25 @@ final class TelemetryStore {
                 database.close();
             }
         }
-        // SQLite may fail on a copied WAL or a vendor build; the text rows are still enough
-        // for the allowlisted metadata and avoid treating a query failure as "no event".
-        if (fields.isEmpty()) {
-            fields.putAll(printableFields(db));
+        // Only fall back to printable scan when SQLite itself failed to open/query; never scrape
+        // freed/deleted SQLite pages after a valid 0-row query (those contain old ghost values).
+        if (!sqlQueried && latestFields.isEmpty() && prevId == 0L) {
+            latestFields.putAll(printableFields(db));
         }
         db.delete();
         wal.delete();
         shm.delete();
-        ingest(context, target, fields, "target-db");
+        if (!ledgerBatch.isEmpty()) {
+            updateLocalStoreOnly(context, target, latestFields, "target-db");
+            LedgerIngestor.ingestBatchEntries(context, target, Dashboard.activeUserId(),
+                    ledgerBatch);
+        } else if (!latestFields.isEmpty()) {
+            ingest(context, target, latestFields, "target-db");
+        }
         if (!unseen.isEmpty()) {
             recordUnseenKeys(context, target, unseen);
         }
+        return sqlQueried;
     }
 
     private static Map<String, String> printableFields(File file) {
@@ -168,34 +249,49 @@ final class TelemetryStore {
         }
     }
 
-    static synchronized Map<String, Entry> read(Context context, String target) {        Map<String, Entry> out = new LinkedHashMap<>();
+    static synchronized Map<String, Entry> read(Context context, String target) {
+        if (target == null || target.isEmpty()) {
+            return new LinkedHashMap<>();
+        }
+        String key = safe(target);
+        Map<String, Entry> cached = MEM_CACHE.get(key);
+        if (cached != null) {
+            return new LinkedHashMap<>(cached);
+        }
+        Map<String, Entry> out = new LinkedHashMap<>();
+        if (context == null) {
+            return out;
+        }
         File file = file(context, target);
         if (!file.isFile()) {
-            return out;
+            MEM_CACHE.put(key, out);
+            return new LinkedHashMap<>(out);
         }
         try {
             JSONObject root = new JSONObject(readText(file));
             JSONObject fields = root.optJSONObject("fields");
             if (fields == null) {
-                return out;
+                MEM_CACHE.put(key, out);
+                return new LinkedHashMap<>(out);
             }
             java.util.Iterator<String> it = fields.keys();
             while (it.hasNext()) {
-                String key = it.next();
-                if (!allowed(key)) {
+                String k = it.next();
+                if (!allowed(k)) {
                     continue;
                 }
-                JSONObject value = fields.optJSONObject(key);
+                JSONObject value = fields.optJSONObject(k);
                 if (value == null) {
                     continue;
                 }
-                out.put(key, new Entry(value.optString("v", ""),
+                out.put(k, new Entry(value.optString("v", ""),
                         value.optLong("first", 0L), value.optLong("last", 0L),
                         value.optInt("count", 1), value.optString("source", "")));
             }
         } catch (Throwable ignored) {
         }
-        return out;
+        MEM_CACHE.put(key, out);
+        return new LinkedHashMap<>(out);
     }
 
     static synchronized void ingest(Context context, String target,
@@ -203,8 +299,20 @@ final class TelemetryStore {
         if (context == null || target == null || fields == null || fields.isEmpty()) {
             return;
         }
+        boolean changed = updateLocalStoreOnly(context, target, fields, source);
+        if (changed) {
+            LedgerIngestor.ingestTelemetryFields(context, target, Dashboard.activeUserId(),
+                    fields, source);
+        }
+    }
+
+    /** Updates in-memory + on-disk latest.json only when values actually changed or touch aged. */
+    private static boolean updateLocalStoreOnly(Context context, String target,
+            Map<String, String> fields, String source) {
         Map<String, Entry> current = read(context, target);
         long now = System.currentTimeMillis();
+        boolean dirty = false;
+        boolean valueChanged = false;
         for (Map.Entry<String, String> field : fields.entrySet()) {
             String key = normalize(field.getKey());
             String value = field.getValue();
@@ -213,18 +321,25 @@ final class TelemetryStore {
             }
             Entry old = current.get(key);
             if (old != null && old.value.equals(value)) {
-                current.put(key, new Entry(value, old.firstSeen, now, old.count + 1, source));
+                if ((now - old.lastSeen) >= MIN_TOUCH_PERSIST_MS) {
+                    current.put(key, new Entry(value, old.firstSeen, now, old.count + 1, source));
+                    dirty = true;
+                }
             } else {
                 current.put(key, new Entry(value, now, now, 1, source));
                 appendHistory(context, target, key, value, source, now);
+                dirty = true;
+                valueChanged = true;
             }
         }
-        write(context, target, current);
-        LedgerIngestor.ingestTelemetryFields(context, target, Dashboard.activeUserId(),
-                fields, source);
+        if (dirty) {
+            MEM_CACHE.put(safe(target), new LinkedHashMap<>(current));
+            write(context, target, current);
+        }
+        return dirty || valueChanged;
     }
 
-    /** Parse the target-process JSONL journal written by the hook. */
+    /** Parse the target-process JSONL journal written by legacy debugTelemetry mode. */
     static synchronized void ingestJournal(Context context, String target, String text) {
         if (context == null || target == null || text == null || text.isEmpty()) {
             return;
@@ -325,7 +440,6 @@ final class TelemetryStore {
             File temp = new File(file.getPath() + ".tmp");
             try (FileOutputStream out = new FileOutputStream(temp)) {
                 out.write(root.toString().getBytes(StandardCharsets.UTF_8));
-                out.getFD().sync();
             }
             if (!temp.renameTo(file)) {
                 Files.copy(temp.toPath(), file.toPath(),
@@ -411,7 +525,6 @@ final class TelemetryStore {
             File temp = new File(file.getPath() + ".tmp");
             try (FileOutputStream out = new FileOutputStream(temp)) {
                 out.write(root.toString().getBytes(StandardCharsets.UTF_8));
-                out.getFD().sync();
             }
             if (!temp.renameTo(file)) {
                 Files.copy(temp.toPath(), file.toPath(),

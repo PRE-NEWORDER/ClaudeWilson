@@ -21,6 +21,7 @@ public final class TargetRegistry {
             "/data/local/tmp/persona.json",
             Collections.<String>emptyList(),
             Collections.<String>emptyList(),
+            Arrays.asList("claude.ai", "anthropic.com"),
             Arrays.asList("claude.ai", "anthropic.com"));
 
     /**
@@ -40,7 +41,8 @@ public final class TargetRegistry {
                     "device_id", "uuid", "installation", "account_id"),
             Arrays.asList("integrity", "attestation", "captcha", "codex", "device_key",
                     "playintegrity", "hcaptcha"),
-            Arrays.asList("chatgpt.com", "openai.com", "auth0.com"));
+            Arrays.asList("chatgpt.com", "openai.com", "auth0.com"),
+            Arrays.asList("chatgpt.com", "openai.com"));
 
     private static final List<TargetSpec> ALL =
             Collections.unmodifiableList(Arrays.asList(CLAUDE, CHATGPT));
@@ -65,16 +67,24 @@ public final class TargetRegistry {
         return null;
     }
 
-    /** Stored selections survive releases that drop a target; an unknown id falls back. */
-    public static TargetSpec byId(String id) {
-        if (id != null) {
-            for (TargetSpec spec : ALL) {
-                if (spec.id().equals(id)) {
-                    return spec;
-                }
+    /** Exact lookup by target id, returning null when blank or unknown. */
+    public static TargetSpec findById(String id) {
+        if (id == null || id.trim().isEmpty()) {
+            return null;
+        }
+        String needle = id.trim().toLowerCase(java.util.Locale.ROOT);
+        for (TargetSpec spec : ALL) {
+            if (spec.id().equals(needle)) {
+                return spec;
             }
         }
-        return CLAUDE;
+        return null;
+    }
+
+    /** Stored selections survive releases that drop a target; an unknown id falls back. */
+    public static TargetSpec byId(String id) {
+        TargetSpec exact = findById(id);
+        return exact != null ? exact : CLAUDE;
     }
 
     /**

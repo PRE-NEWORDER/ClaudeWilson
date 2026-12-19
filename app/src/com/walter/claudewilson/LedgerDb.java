@@ -5,6 +5,7 @@ import android.content.Context;
 import android.database.Cursor;
 import android.database.sqlite.SQLiteDatabase;
 import android.database.sqlite.SQLiteOpenHelper;
+import android.database.sqlite.SQLiteStatement;
 
 import com.walter.claudewilson.model.DiagnosticArchiveParser;
 import com.walter.claudewilson.model.PersonaMatchEngine;
@@ -14,6 +15,7 @@ import com.walter.claudewilson.platform.Diag;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Private SQLite ledger owned exclusively by ClaudeWilson ({@code databases/ledger.db}).
@@ -36,8 +38,50 @@ final class LedgerDb extends SQLiteOpenHelper {
     private static final int MAX_INCIDENTS_PER_SPACE = 500;
     private static final int MAX_HTTP_EVENTS_PER_SPACE = 500;
     private static final int MAX_DIAG_SIGNALS_PER_SPACE = 300;
+    private static final int PRUNE_INTERVAL = 32;
+
+    private static final String SQL_UPSERT_OBS =
+            "INSERT INTO upload_observations ("
+            + "target_id, user_id, field_key, observed_value, source_sdk, "
+            + "first_seen, last_seen, seen_count, persona_snapshot_id, is_restricted_leak"
+            + ") VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?) "
+            + "ON CONFLICT(target_id, user_id, field_key, observed_value, source_sdk) DO UPDATE SET "
+            + "first_seen = min(first_seen, excluded.first_seen), "
+            + "last_seen = max(last_seen, excluded.last_seen), "
+            + "seen_count = seen_count + 1, "
+            + "persona_snapshot_id = CASE WHEN excluded.persona_snapshot_id > 0 "
+            + "THEN excluded.persona_snapshot_id ELSE persona_snapshot_id END, "
+            + "is_restricted_leak = max(is_restricted_leak, excluded.is_restricted_leak)";
+
+    private static final String SQL_UPSERT_DIAG =
+            "INSERT INTO target_diag_signals ("
+            + "target_id, user_id, category, signal_key, signal_value, source_file, "
+            + "first_seen, last_seen, seen_count"
+            + ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1) "
+            + "ON CONFLICT(target_id, user_id, category, signal_key, signal_value, source_file) "
+            + "DO UPDATE SET "
+            + "last_seen = max(last_seen, excluded.last_seen), "
+            + "seen_count = seen_count + 1";
 
     private static volatile LedgerDb instance;
+    private final AtomicLong generation = new AtomicLong(1L);
+    private int obsWritesSincePrune = 0;
+    private int httpWritesSincePrune = 0;
+    private int diagWritesSincePrune = 0;
+
+    static final class ObsEntry {
+        final String key;
+        final String value;
+        final String sourceSdk;
+        final long observedAt;
+
+        ObsEntry(String key, String value, String sourceSdk, long observedAt) {
+            this.key = key;
+            this.value = value;
+            this.sourceSdk = sourceSdk;
+            this.observedAt = observedAt;
+        }
+    }
 
     static final class Incident {
         final long id;
@@ -81,6 +125,22 @@ final class LedgerDb extends SQLiteOpenHelper {
     private LedgerDb(Context context) {
         super(context, DB_NAME, null, DB_VERSION);
         setWriteAheadLoggingEnabled(true);
+    }
+
+    long generation() {
+        return generation.get();
+    }
+
+    @Override
+    public void onConfigure(SQLiteDatabase db) {
+        super.onConfigure(db);
+        try {
+            db.enableWriteAheadLogging();
+            db.rawQuery("PRAGMA synchronous = NORMAL", null).close();
+            db.rawQuery("PRAGMA temp_store = MEMORY", null).close();
+            db.rawQuery("PRAGMA cache_size = -4000", null).close();
+        } catch (Throwable ignored) {
+        }
     }
 
     @Override
@@ -245,8 +305,12 @@ final class LedgerDb extends SQLiteOpenHelper {
             cv.put("egress_country", snap.egressCountry);
             cv.put("location_city", snap.locationCity);
             cv.put("digest", snap.digest);
-            return db.insertWithOnConflict("persona_snapshots", null, cv,
+            long id = db.insertWithOnConflict("persona_snapshots", null, cv,
                     SQLiteDatabase.CONFLICT_REPLACE);
+            if (id > 0L) {
+                generation.incrementAndGet();
+            }
+            return id;
         } catch (Throwable t) {
             Diag.warn("ledger", "recordPersonaSnapshot failed", t);
             return 0L;
@@ -292,84 +356,88 @@ final class LedgerDb extends SQLiteOpenHelper {
         }
     }
 
-    /** Upserts a batch of observed uploaded values for a target/space with retention pruning. */
+    /** Upserts a batch of observed uploaded values for a target/space in one compiled transaction. */
     synchronized void recordObservations(String targetId, String userId,
                                          Map<String, String> values, String sourceSdk,
                                          long observedAt, long snapshotId, Tables tables) {
         if (targetId == null || targetId.isEmpty() || values == null || values.isEmpty()) {
             return;
         }
-        String u = userId == null ? "0" : userId;
         String sdk = sourceSdk == null ? "unknown" : sourceSdk;
         long ts = observedAt > 0L ? observedAt : System.currentTimeMillis();
-        try {
-            SQLiteDatabase db = getWritableDatabase();
-            db.beginTransaction();
-            try {
-                for (Map.Entry<String, String> entry : values.entrySet()) {
-                    String key = entry.getKey();
-                    String val = entry.getValue();
-                    if (key == null || key.isEmpty() || val == null || val.trim().isEmpty()) {
-                        continue;
-                    }
-                    String trimmed = val.trim();
-                    int leak = PersonaMatchEngine.isRestrictedValue(tables, targetId, key, trimmed)
-                            ? 1 : 0;
-                    upsertObservationLocked(db, targetId, u, key, trimmed, sdk, ts,
-                            snapshotId, leak);
-                }
-                pruneObservationsLocked(db, targetId, u, System.currentTimeMillis());
-                db.setTransactionSuccessful();
-            } finally {
-                db.endTransaction();
+        List<ObsEntry> batch = new ArrayList<ObsEntry>(values.size());
+        for (Map.Entry<String, String> entry : values.entrySet()) {
+            String key = entry.getKey();
+            String val = entry.getValue();
+            if (key == null || key.isEmpty() || val == null || val.trim().isEmpty()) {
+                continue;
             }
-        } catch (Throwable t) {
-            Diag.warn("ledger", "recordObservations failed", t);
+            batch.add(new ObsEntry(key, val.trim(), sdk, ts));
         }
+        recordObservationBatch(targetId, userId, batch, snapshotId, tables);
     }
 
-    private static void upsertObservationLocked(SQLiteDatabase db, String targetId, String userId,
-                                                String key, String value, String sdk, long ts,
-                                                long snapshotId, int restrictedLeak) {
-        Cursor c = db.rawQuery(
-                "SELECT id, first_seen, last_seen, seen_count FROM upload_observations "
-                        + "WHERE target_id=? AND user_id=? AND field_key=? "
-                        + "AND observed_value=? AND source_sdk=?",
-                new String[]{targetId, userId, key, value, sdk});
-        try {
-            if (c.moveToFirst()) {
-                long id = c.getLong(0);
-                long first = c.getLong(1);
-                long last = c.getLong(2);
-                int count = c.getInt(3);
-                ContentValues upd = new ContentValues();
-                upd.put("first_seen", Math.min(first, ts));
-                upd.put("last_seen", Math.max(last, ts));
-                upd.put("seen_count", count + 1);
-                if (snapshotId > 0L) {
-                    upd.put("persona_snapshot_id", snapshotId);
-                }
-                if (restrictedLeak == 1) {
-                    upd.put("is_restricted_leak", 1);
-                }
-                db.update("upload_observations", upd, "id=?", new String[]{String.valueOf(id)});
-                return;
-            }
-        } finally {
-            c.close();
+    /**
+     * Upserts heterogeneous multi-SDK observations with per-entry timestamps in a single compiled
+     * SQLite WAL transaction, replacing up to 13 separate transactions + prunes per scan.
+     */
+    synchronized void recordObservationBatch(String targetId, String userId,
+                                             List<ObsEntry> entries, long snapshotId,
+                                             Tables tables) {
+        if (targetId == null || targetId.isEmpty() || entries == null || entries.isEmpty()) {
+            return;
         }
-        ContentValues ins = new ContentValues();
-        ins.put("target_id", targetId);
-        ins.put("user_id", userId);
-        ins.put("field_key", key);
-        ins.put("observed_value", value);
-        ins.put("source_sdk", sdk);
-        ins.put("first_seen", ts);
-        ins.put("last_seen", ts);
-        ins.put("seen_count", 1);
-        ins.put("persona_snapshot_id", snapshotId);
-        ins.put("is_restricted_leak", restrictedLeak);
-        db.insert("upload_observations", null, ins);
+        String u = userId == null ? "0" : userId;
+        long now = System.currentTimeMillis();
+        SQLiteDatabase db = null;
+        SQLiteStatement stmt = null;
+        try {
+            db = getWritableDatabase();
+            db.beginTransaction();
+            stmt = db.compileStatement(SQL_UPSERT_OBS);
+            int written = 0;
+            for (int i = 0; i < entries.size(); i++) {
+                ObsEntry e = entries.get(i);
+                if (e == null || e.key == null || e.key.isEmpty()
+                        || e.value == null || e.value.isEmpty()) {
+                    continue;
+                }
+                String sdk = (e.sourceSdk == null || e.sourceSdk.isEmpty())
+                        ? "unknown" : e.sourceSdk;
+                long ts = e.observedAt > 0L ? e.observedAt : now;
+                int leak = PersonaMatchEngine.isRestrictedValue(tables, targetId, e.key, e.value)
+                        ? 1 : 0;
+                stmt.clearBindings();
+                stmt.bindString(1, targetId);
+                stmt.bindString(2, u);
+                stmt.bindString(3, e.key);
+                stmt.bindString(4, e.value);
+                stmt.bindString(5, sdk);
+                stmt.bindLong(6, ts);
+                stmt.bindLong(7, ts);
+                stmt.bindLong(8, snapshotId);
+                stmt.bindLong(9, leak);
+                stmt.execute();
+                written++;
+            }
+            if (written > 0 && ++obsWritesSincePrune >= PRUNE_INTERVAL) {
+                obsWritesSincePrune = 0;
+                pruneObservationsLocked(db, targetId, u, now);
+            }
+            db.setTransactionSuccessful();
+            if (written > 0) {
+                generation.incrementAndGet();
+            }
+        } catch (Throwable t) {
+            Diag.warn("ledger", "recordObservationBatch failed", t);
+        } finally {
+            if (stmt != null) {
+                try { stmt.close(); } catch (Throwable ignored) {}
+            }
+            if (db != null) {
+                try { db.endTransaction(); } catch (Throwable ignored) {}
+            }
+        }
     }
 
     private static void pruneObservationsLocked(SQLiteDatabase db, String targetId, String userId,
@@ -423,14 +491,21 @@ final class LedgerDb extends SQLiteOpenHelper {
         String u = userId == null ? "0" : userId;
         try {
             SQLiteDatabase db = getWritableDatabase();
-            db.delete("upload_observations", "target_id=? AND user_id=?",
-                    new String[]{targetId, u});
-            db.delete("persona_snapshots", "target_id=? AND user_id=?",
-                    new String[]{targetId, u});
-            db.delete("target_http_events", "target_id=? AND user_id=?",
-                    new String[]{targetId, u});
-            db.delete("target_diag_signals", "target_id=? AND user_id=?",
-                    new String[]{targetId, u});
+            db.beginTransaction();
+            try {
+                db.delete("upload_observations", "target_id=? AND user_id=?",
+                        new String[]{targetId, u});
+                db.delete("persona_snapshots", "target_id=? AND user_id=?",
+                        new String[]{targetId, u});
+                db.delete("target_http_events", "target_id=? AND user_id=?",
+                        new String[]{targetId, u});
+                db.delete("target_diag_signals", "target_id=? AND user_id=?",
+                        new String[]{targetId, u});
+                db.setTransactionSuccessful();
+            } finally {
+                db.endTransaction();
+            }
+            generation.incrementAndGet();
         } catch (Throwable t) {
             Diag.warn("ledger", "clearSpace failed", t);
         }
@@ -475,6 +550,7 @@ final class LedgerDb extends SQLiteOpenHelper {
                     + "WHERE target_id=? AND user_id=? ORDER BY occurred_at DESC LIMIT "
                     + MAX_INCIDENTS_PER_SPACE + ")",
                     new Object[]{targetId, u, targetId, u});
+            generation.incrementAndGet();
             return id;
         } catch (Throwable t) {
             Diag.warn("ledger", "recordIncident failed", t);
@@ -558,15 +634,19 @@ final class LedgerDb extends SQLiteOpenHelper {
                 db.insertWithOnConflict("target_http_events", null, cv,
                         SQLiteDatabase.CONFLICT_IGNORE);
             }
-            long cutoff = System.currentTimeMillis() - RETENTION_MS;
-            db.delete("target_http_events", "target_id=? AND user_id=? AND occurred_at<?",
-                    new String[]{targetId, u, String.valueOf(cutoff)});
-            db.execSQL("DELETE FROM target_http_events WHERE target_id=? AND user_id=? "
-                    + "AND id NOT IN (SELECT id FROM target_http_events "
-                    + "WHERE target_id=? AND user_id=? ORDER BY occurred_at DESC LIMIT "
-                    + MAX_HTTP_EVENTS_PER_SPACE + ")",
-                    new Object[]{targetId, u, targetId, u});
+            if (++httpWritesSincePrune >= PRUNE_INTERVAL) {
+                httpWritesSincePrune = 0;
+                long cutoff = System.currentTimeMillis() - RETENTION_MS;
+                db.delete("target_http_events", "target_id=? AND user_id=? AND occurred_at<?",
+                        new String[]{targetId, u, String.valueOf(cutoff)});
+                db.execSQL("DELETE FROM target_http_events WHERE target_id=? AND user_id=? "
+                        + "AND id NOT IN (SELECT id FROM target_http_events "
+                        + "WHERE target_id=? AND user_id=? ORDER BY occurred_at DESC LIMIT "
+                        + MAX_HTTP_EVENTS_PER_SPACE + ")",
+                        new Object[]{targetId, u, targetId, u});
+            }
             db.setTransactionSuccessful();
+            generation.incrementAndGet();
         } catch (Throwable t) {
             Diag.warn("ledger", "recordHttpEvents failed", t);
         } finally {
@@ -618,61 +698,48 @@ final class LedgerDb extends SQLiteOpenHelper {
         }
         String u = userId == null ? "0" : userId;
         SQLiteDatabase db = null;
+        SQLiteStatement stmt = null;
         try {
             db = getWritableDatabase();
             db.beginTransaction();
-            for (DiagnosticArchiveParser.DimSignal s : signals) {
+            stmt = db.compileStatement(SQL_UPSERT_DIAG);
+            int written = 0;
+            for (int i = 0; i < signals.size(); i++) {
+                DiagnosticArchiveParser.DimSignal s = signals.get(i);
                 if (s == null || s.signalKey.isEmpty() || s.signalValue.isEmpty()) continue;
-                Cursor c = db.rawQuery(
-                        "SELECT id, seen_count, last_seen FROM target_diag_signals "
-                                + "WHERE target_id=? AND user_id=? AND category=? "
-                                + "AND signal_key=? AND signal_value=? AND source_file=?",
-                        new String[]{targetId, u, s.category, s.signalKey, s.signalValue, s.sourceFile});
-                long existId = -1L;
-                int prevCount = 0;
-                long prevLast = 0L;
-                try {
-                    if (c.moveToFirst()) {
-                        existId = c.getLong(0);
-                        prevCount = c.getInt(1);
-                        prevLast = c.getLong(2);
-                    }
-                } finally {
-                    c.close();
-                }
-                if (existId >= 0L) {
-                    ContentValues upd = new ContentValues();
-                    upd.put("last_seen", Math.max(prevLast, s.lastSeen));
-                    upd.put("seen_count", prevCount + 1);
-                    db.update("target_diag_signals", upd, "id=?",
-                            new String[]{String.valueOf(existId)});
-                } else {
-                    ContentValues cv = new ContentValues();
-                    cv.put("target_id", targetId);
-                    cv.put("user_id", u);
-                    cv.put("category", s.category);
-                    cv.put("signal_key", s.signalKey);
-                    cv.put("signal_value", s.signalValue);
-                    cv.put("source_file", s.sourceFile);
-                    cv.put("first_seen", s.firstSeen);
-                    cv.put("last_seen", s.lastSeen);
-                    cv.put("seen_count", 1);
-                    db.insertWithOnConflict("target_diag_signals", null, cv,
-                            SQLiteDatabase.CONFLICT_IGNORE);
-                }
+                stmt.clearBindings();
+                stmt.bindString(1, targetId);
+                stmt.bindString(2, u);
+                stmt.bindString(3, s.category);
+                stmt.bindString(4, s.signalKey);
+                stmt.bindString(5, s.signalValue);
+                stmt.bindString(6, s.sourceFile);
+                stmt.bindLong(7, s.firstSeen);
+                stmt.bindLong(8, s.lastSeen);
+                stmt.execute();
+                written++;
             }
-            long cutoff = System.currentTimeMillis() - RETENTION_MS;
-            db.delete("target_diag_signals", "target_id=? AND user_id=? AND last_seen<?",
-                    new String[]{targetId, u, String.valueOf(cutoff)});
-            db.execSQL("DELETE FROM target_diag_signals WHERE target_id=? AND user_id=? "
-                    + "AND id NOT IN (SELECT id FROM target_diag_signals "
-                    + "WHERE target_id=? AND user_id=? ORDER BY last_seen DESC LIMIT "
-                    + MAX_DIAG_SIGNALS_PER_SPACE + ")",
-                    new Object[]{targetId, u, targetId, u});
+            if (written > 0 && ++diagWritesSincePrune >= PRUNE_INTERVAL) {
+                diagWritesSincePrune = 0;
+                long cutoff = System.currentTimeMillis() - RETENTION_MS;
+                db.delete("target_diag_signals", "target_id=? AND user_id=? AND last_seen<?",
+                        new String[]{targetId, u, String.valueOf(cutoff)});
+                db.execSQL("DELETE FROM target_diag_signals WHERE target_id=? AND user_id=? "
+                        + "AND id NOT IN (SELECT id FROM target_diag_signals "
+                        + "WHERE target_id=? AND user_id=? ORDER BY last_seen DESC LIMIT "
+                        + MAX_DIAG_SIGNALS_PER_SPACE + ")",
+                        new Object[]{targetId, u, targetId, u});
+            }
             db.setTransactionSuccessful();
+            if (written > 0) {
+                generation.incrementAndGet();
+            }
         } catch (Throwable t) {
             Diag.warn("ledger", "recordDiagSignals failed", t);
         } finally {
+            if (stmt != null) {
+                try { stmt.close(); } catch (Throwable ignored) {}
+            }
             if (db != null) {
                 try { db.endTransaction(); } catch (Throwable ignored) {}
             }

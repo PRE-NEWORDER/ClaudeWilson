@@ -138,6 +138,25 @@ public final class RootScript {
                 + " && sync";
     }
 
+    /**
+     * Provisions the SELinux-matched telemetry spool under {@code spoolDir} ({@code 0711}) with
+     * {@code configDir} locked to {@code 0755} and the spool file {@code 0600} owned by the target UID.
+     */
+    public static String ensureTelemetrySpool(String configDir, String spoolDir,
+                                              String spoolPath, String user, String pkg) {
+        validateUserAndPackage(user, pkg);
+        String pkgDir = "0".equals(user) ? "/data/data/" + pkg : "/data/user/" + user + "/" + pkg;
+        return "mkdir -p " + spoolDir + " && chmod 0755 " + configDir + " && chmod 0711 " + spoolDir
+                + " && P=/proc/1/root" + pkgDir + "; [ -d \"$P\" ] || P=" + pkgDir + "; "
+                + "[ -d \"$P\" ] || exit 0; "
+                + "F=" + spoolPath + "; [ -f \"$F\" ] || : > \"$F\"; "
+                + "UG=$(stat -c '%u:%g' \"$P\" 2>/dev/null); "
+                + "SC=$(ls -Zd \"$P\" 2>/dev/null | awk '{print $1}'); "
+                + "[ -n \"$UG\" ] && chown \"$UG\" \"$F\" 2>/dev/null; "
+                + "chmod 0600 \"$F\" 2>/dev/null; "
+                + "[ -n \"$SC\" ] && chcon \"$SC\" \"$F\" 2>/dev/null; true";
+    }
+
     private static void validateUserAndPackage(String user, String pkg) {
         if (!ShellQuote.numeric(user)) {
             throw new IllegalArgumentException("invalid user id: " + user);
